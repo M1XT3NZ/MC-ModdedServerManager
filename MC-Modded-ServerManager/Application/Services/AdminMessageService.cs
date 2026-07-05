@@ -1,0 +1,150 @@
+using MC_Modded_ServerManager.Core.Enums;
+using MC_Modded_ServerManager.Core.Interfaces;
+using MC_Modded_ServerManager.Core.Models;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+
+namespace MC_Modded_ServerManager.Application.Services;
+
+public sealed class AdminMessageService : BackgroundService, IAdminMessageService
+{
+    private readonly IServerProfileRepository _profileRepository;
+    private readonly IServerProcessService _serverProcessService;
+    private readonly ILogger<AdminMessageService> _logger;
+    private readonly Dictionary<Guid, DateTimeOffset> _nextRandomSend = new();
+
+    public AdminMessageService(
+        IServerProfileRepository profileRepository,
+        IServerProcessService serverProcessService,
+        ILogger<AdminMessageService> logger)
+    {
+        _profileRepository = profileRepository;
+        _serverProcessService = serverProcessService;
+        _logger = logger;
+    }
+
+    public async Task<OperationResult> BroadcastAsync(ServerProfile profile, string message, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(message))
+        {
+            return OperationResult.Fail("Broadcast message is empty.");
+        }
+
+        var rendered = RenderMessage(profile, message, null);
+        return await _serverProcessService.SendCommandAsync(profile, $"say {rendered}", cancellationToken);
+    }
+
+    public async Task<OperationResult> SendRandomMessageAsync(ServerProfile profile, CancellationToken cancellationToken)
+    {
+        if (!profile.AdminMessages.Enabled || !profile.AdminMessages.RandomMessagesEnabled)
+        {
+            return OperationResult.Fail("Random admin messages are disabled.");
+        }
+
+        if (IsQuietHour(profile.AdminMessages, DateTimeOffset.Now))
+        {
+            return OperationResult.Fail("Quiet hours are active.");
+        }
+
+        var cooldown = TimeSpan.FromMinutes(Math.Max(1, profile.AdminMessages.CooldownMinutes));
+        var candidates = profile.AdminMessages.Templates
+            .Where(template => template.Enabled)
+            .Where(template => template.LastSentAt is null || DateTimeOffset.UtcNow - template.LastSentAt.Value > cooldown)
+            .ToList();
+
+        if (candidates.Count == 0)
+        {
+            return OperationResult.Fail("No admin message templates are available outside cooldown.");
+        }
+
+        var template = candidates[Random.Shared.Next(candidates.Count)];
+        var result = await BroadcastAsync(profile, template.Message, cancellationToken);
+        if (result.Success)
+        {
+            template.LastSentAt = DateTimeOffset.UtcNow;
+            await _profileRepository.SaveAsync(profile, cancellationToken);
+        }
+
+        return result;
+    }
+
+    public string RenderMessage(ServerProfile profile, string template, DateTimeOffset? nextRestart)
+    {
+        var installed = profile.InstalledModpack?.Version ?? "unknown";
+        return template
+            .Replace("{serverName}", profile.ServerName, StringComparison.OrdinalIgnoreCase)
+            .Replace("{onlinePlayers}", "unknown", StringComparison.OrdinalIgnoreCase)
+            .Replace("{maxPlayers}", "unknown", StringComparison.OrdinalIgnoreCase)
+            .Replace("{time}", DateTime.Now.ToShortTimeString(), StringComparison.OrdinalIgnoreCase)
+            .Replace("{nextRestart}", nextRestart?.LocalDateTime.ToString("g") ?? "not scheduled", StringComparison.OrdinalIgnoreCase)
+            .Replace("{modpackVersion}", installed, StringComparison.OrdinalIgnoreCase);
+    }
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            try
+            {
+                var profiles = await _profileRepository.GetAllAsync(stoppingToken);
+                foreach (var profile in profiles)
+                {
+                    if (!profile.AdminMessages.Enabled || !profile.AdminMessages.RandomMessagesEnabled)
+                    {
+                        continue;
+                    }
+
+                    var state = _serverProcessService.GetRuntimeState(profile);
+                    if (state.Status != ServerStatus.Online)
+                    {
+                        continue;
+                    }
+
+                    if (!_nextRandomSend.TryGetValue(profile.Id, out var nextSend))
+                    {
+                        _nextRandomSend[profile.Id] = CalculateNextSend(profile);
+                        continue;
+                    }
+
+                    if (DateTimeOffset.UtcNow >= nextSend)
+                    {
+                        await SendRandomMessageAsync(profile, stoppingToken);
+                        _nextRandomSend[profile.Id] = CalculateNextSend(profile);
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Admin message background loop failed");
+            }
+
+            await Task.Delay(TimeSpan.FromSeconds(30), stoppingToken);
+        }
+    }
+
+    private static DateTimeOffset CalculateNextSend(ServerProfile profile)
+    {
+        var min = Math.Max(1, profile.AdminMessages.RandomIntervalMinMinutes);
+        var max = Math.Max(min, profile.AdminMessages.RandomIntervalMaxMinutes);
+        return DateTimeOffset.UtcNow.AddMinutes(Random.Shared.Next(min, max + 1));
+    }
+
+    private static bool IsQuietHour(AdminMessageSettings settings, DateTimeOffset now)
+    {
+        if (!settings.QuietHoursEnabled ||
+            !TimeSpan.TryParse(settings.QuietHoursStart, out var start) ||
+            !TimeSpan.TryParse(settings.QuietHoursEnd, out var end))
+        {
+            return false;
+        }
+
+        var current = now.TimeOfDay;
+        return start <= end
+            ? current >= start && current < end
+            : current >= start || current < end;
+    }
+}

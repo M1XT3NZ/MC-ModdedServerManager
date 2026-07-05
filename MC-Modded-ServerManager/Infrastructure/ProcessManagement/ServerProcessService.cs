@@ -1,0 +1,438 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.IO;
+using MC_Modded_ServerManager.Core.Enums;
+using MC_Modded_ServerManager.Core.Interfaces;
+using MC_Modded_ServerManager.Core.Models;
+using Microsoft.Extensions.Logging;
+
+namespace MC_Modded_ServerManager.Infrastructure.ProcessManagement;
+
+public sealed class ServerProcessService : IServerProcessService
+{
+    private readonly ConcurrentDictionary<Guid, ManagedServerProcess> _processes = new();
+    private readonly ConcurrentDictionary<Guid, ServerRuntimeState> _states = new();
+    private readonly ILogService _logService;
+    private readonly IRconService _rconService;
+    private readonly ILogger<ServerProcessService> _logger;
+
+    public ServerProcessService(ILogService logService, IRconService rconService, ILogger<ServerProcessService> logger)
+    {
+        _logService = logService;
+        _rconService = rconService;
+        _logger = logger;
+    }
+
+    public event EventHandler<ServerRuntimeState>? StateChanged;
+
+    public IReadOnlyList<ServerRuntimeState> GetRuntimeStates() => _states.Values.OrderBy(state => state.ServerName).ToList();
+
+    public ServerRuntimeState GetRuntimeState(ServerProfile profile) =>
+        _states.GetOrAdd(profile.Id, _ => new ServerRuntimeState
+        {
+            ServerId = profile.Id,
+            ServerName = profile.ServerName,
+            Status = ServerStatus.Offline,
+            StatusMessage = "Offline"
+        });
+
+    public async Task<OperationResult> StartAsync(ServerProfile profile, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_processes.TryGetValue(profile.Id, out var existing) && !existing.Process.HasExited)
+        {
+            return OperationResult.Fail("Server is already running.");
+        }
+
+        var validation = ValidateProfile(profile);
+        if (!validation.Success)
+        {
+            return validation;
+        }
+
+        try
+        {
+            SetState(profile, ServerStatus.Starting, "Starting");
+            var startInfo = CreateStartInfo(profile);
+            var process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
+            if (!process.Start())
+            {
+                SetState(profile, ServerStatus.Offline, "Failed to start");
+                return OperationResult.Fail("Process failed to start.");
+            }
+
+            var managed = new ManagedServerProcess(process, profile);
+            _processes[profile.Id] = managed;
+
+            process.OutputDataReceived += (_, e) => AppendLog(profile, "stdout", e.Data);
+            process.ErrorDataReceived += (_, e) => AppendLog(profile, "stderr", e.Data);
+            process.Exited += async (_, _) => await OnProcessExitedAsync(profile, managed);
+            process.BeginOutputReadLine();
+            process.BeginErrorReadLine();
+
+            SetState(profile, ServerStatus.Online, $"Online (PID {process.Id})", process.Id, startedAt: DateTimeOffset.UtcNow);
+            AppendActivity(profile, "Server process started.");
+            await Task.CompletedTask;
+            return OperationResult.Ok("Server started.");
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to start server {ServerName}", profile.ServerName);
+            SetState(profile, ServerStatus.Offline, "Start failed");
+            return OperationResult.Fail($"Failed to start server: {ex.Message}", ex);
+        }
+    }
+
+    public async Task<OperationResult> StopAsync(ServerProfile profile, ServerStopOptions? options, CancellationToken cancellationToken)
+    {
+        options ??= new ServerStopOptions
+        {
+            ForceKillOnTimeout = profile.ForceKillOnStopTimeout,
+            Timeout = TimeSpan.FromSeconds(profile.StopTimeoutSeconds)
+        };
+
+        if (!_processes.TryGetValue(profile.Id, out var managed) || managed.Process.HasExited)
+        {
+            SetState(profile, ServerStatus.Offline, "Offline");
+            return OperationResult.Ok("Server is already stopped.");
+        }
+
+        try
+        {
+            managed.ExpectedStop = true;
+            SetState(profile, ServerStatus.Stopping, "Stopping");
+            if (options.BroadcastWarning && !string.IsNullOrWhiteSpace(options.WarningMessage))
+            {
+                await SendCommandAsync(profile, $"say {options.WarningMessage}", cancellationToken);
+            }
+
+            if (options.SaveAll)
+            {
+                await SendCommandAsync(profile, "save-all", cancellationToken);
+            }
+
+            await SendCommandAsync(profile, "stop", cancellationToken);
+
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeoutCts.CancelAfter(options.Timeout);
+            try
+            {
+                await managed.Process.WaitForExitAsync(timeoutCts.Token);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                if (!options.ForceKillOnTimeout)
+                {
+                    SetState(profile, ServerStatus.Stopping, "Stop timed out; waiting for user action");
+                    return OperationResult.Fail("Graceful stop timed out. Force kill is disabled.");
+                }
+
+                managed.Process.Kill(entireProcessTree: true);
+                await managed.Process.WaitForExitAsync(cancellationToken);
+            }
+
+            SetState(profile, ServerStatus.Offline, "Offline", lastStoppedAt: DateTimeOffset.UtcNow);
+            AppendActivity(profile, "Server process stopped.");
+            return OperationResult.Ok("Server stopped.");
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to stop server {ServerName}", profile.ServerName);
+            return OperationResult.Fail($"Failed to stop server: {ex.Message}", ex);
+        }
+    }
+
+    public async Task<OperationResult> RestartAsync(ServerProfile profile, CancellationToken cancellationToken)
+    {
+        SetState(profile, ServerStatus.Restarting, "Restarting");
+        var stop = await StopAsync(profile, new ServerStopOptions
+        {
+            ForceKillOnTimeout = profile.ForceKillOnStopTimeout,
+            Timeout = TimeSpan.FromSeconds(profile.StopTimeoutSeconds)
+        }, cancellationToken);
+        if (!stop.Success)
+        {
+            return stop;
+        }
+
+        return await StartAsync(profile, cancellationToken);
+    }
+
+    public async Task<OperationResult> KillAsync(ServerProfile profile, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!_processes.TryGetValue(profile.Id, out var managed) || managed.Process.HasExited)
+        {
+            SetState(profile, ServerStatus.Offline, "Offline");
+            return OperationResult.Ok("Server is already stopped.");
+        }
+
+        try
+        {
+            managed.ExpectedStop = true;
+            managed.Process.Kill(entireProcessTree: true);
+            await managed.Process.WaitForExitAsync(cancellationToken);
+            SetState(profile, ServerStatus.Offline, "Killed", lastStoppedAt: DateTimeOffset.UtcNow);
+            AppendActivity(profile, "Server process killed.");
+            return OperationResult.Ok("Server killed.");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return OperationResult.Fail($"Failed to kill server: {ex.Message}", ex);
+        }
+    }
+
+    public async Task<OperationResult> SendCommandAsync(ServerProfile profile, string command, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (profile.Rcon.Enabled)
+        {
+            var rconResult = await _rconService.SendCommandAsync(profile, command, cancellationToken);
+            if (rconResult.Success)
+            {
+                AppendActivity(profile, $"> {command}");
+                return OperationResult.Ok(rconResult.Message);
+            }
+        }
+
+        if (!_processes.TryGetValue(profile.Id, out var managed) || managed.Process.HasExited)
+        {
+            return OperationResult.Fail("Server process is not running and RCON did not handle the command.");
+        }
+
+        try
+        {
+            await managed.Process.StandardInput.WriteLineAsync(command.AsMemory(), cancellationToken);
+            await managed.Process.StandardInput.FlushAsync(cancellationToken);
+            AppendActivity(profile, $"> {command}");
+            return OperationResult.Ok("Command sent to server stdin.");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return OperationResult.Fail($"Failed to send command: {ex.Message}", ex);
+        }
+    }
+
+    private OperationResult ValidateProfile(ServerProfile profile)
+    {
+        if (string.IsNullOrWhiteSpace(profile.ServerRootFolder) || !Directory.Exists(profile.ServerRootFolder))
+        {
+            return OperationResult.Fail("Server root folder does not exist.");
+        }
+
+        var workingDirectory = ResolveWorkingDirectory(profile);
+        if (!Directory.Exists(workingDirectory))
+        {
+            return OperationResult.Fail("Working directory does not exist.");
+        }
+
+        if (profile.UseStartupScript)
+        {
+            var scriptPath = ResolvePath(profile.StartupScriptPath, profile.ServerRootFolder);
+            if (string.IsNullOrWhiteSpace(scriptPath) || !File.Exists(scriptPath))
+            {
+                return OperationResult.Fail("Startup script path does not exist.");
+            }
+        }
+        else
+        {
+            var jarPath = ResolvePath(profile.ServerJarPath, profile.ServerRootFolder);
+            if (string.IsNullOrWhiteSpace(jarPath) || !File.Exists(jarPath))
+            {
+                return OperationResult.Fail("Server jar path does not exist.");
+            }
+        }
+
+        return OperationResult.Ok();
+    }
+
+    private static ProcessStartInfo CreateStartInfo(ServerProfile profile)
+    {
+        var workingDirectory = ResolveWorkingDirectory(profile);
+        if (profile.UseStartupScript)
+        {
+            var scriptPath = ResolvePath(profile.StartupScriptPath, profile.ServerRootFolder);
+            var extension = Path.GetExtension(scriptPath).ToLowerInvariant();
+            if (extension is ".bat" or ".cmd")
+            {
+                return new ProcessStartInfo
+                {
+                    FileName = "cmd.exe",
+                    Arguments = $"/c \"{scriptPath}\"",
+                    WorkingDirectory = workingDirectory,
+                    RedirectStandardInput = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                };
+            }
+
+            return new ProcessStartInfo
+            {
+                FileName = scriptPath,
+                WorkingDirectory = workingDirectory,
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+        }
+
+        var jarPath = ResolvePath(profile.ServerJarPath, profile.ServerRootFolder);
+        var args = new List<string>
+        {
+            $"-Xms{profile.JavaMemoryMin}",
+            $"-Xmx{profile.JavaMemoryMax}"
+        };
+
+        if (!string.IsNullOrWhiteSpace(profile.AdditionalJvmArguments))
+        {
+            args.Add(profile.AdditionalJvmArguments);
+        }
+
+        args.Add("-jar");
+        args.Add($"\"{jarPath}\"");
+
+        if (!string.IsNullOrWhiteSpace(profile.AdditionalServerArguments))
+        {
+            args.Add(profile.AdditionalServerArguments);
+        }
+
+        return new ProcessStartInfo
+        {
+            FileName = string.IsNullOrWhiteSpace(profile.JavaExecutablePath) ? "java" : profile.JavaExecutablePath,
+            Arguments = string.Join(' ', args),
+            WorkingDirectory = workingDirectory,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+    }
+
+    private async Task OnProcessExitedAsync(ServerProfile profile, ManagedServerProcess managed)
+    {
+        _processes.TryRemove(profile.Id, out _);
+        if (managed.ExpectedStop)
+        {
+            SetState(profile, ServerStatus.Offline, "Offline", lastStoppedAt: DateTimeOffset.UtcNow);
+            return;
+        }
+
+        SetState(profile, ServerStatus.Crashed, $"Crashed with exit code {managed.Process.ExitCode}", lastCrashAt: DateTimeOffset.UtcNow);
+        AppendLog(profile, "activity", $"Server crashed with exit code {managed.Process.ExitCode}.");
+
+        if (profile.AutoRestartOnCrash)
+        {
+            await Task.Delay(TimeSpan.FromSeconds(5));
+            await StartAsync(profile, CancellationToken.None);
+        }
+    }
+
+    private void SetState(
+        ServerProfile profile,
+        ServerStatus status,
+        string message,
+        int? processId = null,
+        DateTimeOffset? startedAt = null,
+        DateTimeOffset? lastStoppedAt = null,
+        DateTimeOffset? lastCrashAt = null)
+    {
+        var state = GetRuntimeState(profile);
+        state.ServerName = profile.ServerName;
+        state.Status = status;
+        state.StatusMessage = message;
+        if (processId.HasValue)
+        {
+            state.ProcessId = processId;
+        }
+
+        if (startedAt.HasValue)
+        {
+            state.StartedAt = startedAt;
+        }
+
+        if (lastStoppedAt.HasValue)
+        {
+            state.LastStoppedAt = lastStoppedAt;
+            state.ProcessId = null;
+            state.StartedAt = null;
+        }
+
+        if (lastCrashAt.HasValue)
+        {
+            state.LastCrashAt = lastCrashAt;
+            state.ProcessId = null;
+            state.StartedAt = null;
+        }
+
+        StateChanged?.Invoke(this, state);
+    }
+
+    private void AppendLog(ServerProfile profile, string source, string? message)
+    {
+        if (string.IsNullOrWhiteSpace(message))
+        {
+            return;
+        }
+
+        _logService.Append(new ServerLogEntry
+        {
+            ServerId = profile.Id,
+            ServerName = profile.ServerName,
+            Source = source,
+            Message = message
+        });
+    }
+
+    private void AppendActivity(ServerProfile profile, string message)
+    {
+        _logService.Append(new ServerLogEntry
+        {
+            ServerId = profile.Id,
+            ServerName = profile.ServerName,
+            Source = "activity",
+            Kind = LogEntryKind.Activity,
+            Message = message
+        });
+    }
+
+    private static string ResolveWorkingDirectory(ServerProfile profile) =>
+        string.IsNullOrWhiteSpace(profile.WorkingDirectory)
+            ? profile.ServerRootFolder
+            : ResolvePath(profile.WorkingDirectory, profile.ServerRootFolder);
+
+    private static string ResolvePath(string path, string root)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return string.Empty;
+        }
+
+        return Path.IsPathRooted(path) ? Path.GetFullPath(path) : Path.GetFullPath(Path.Combine(root, path));
+    }
+
+    private sealed class ManagedServerProcess
+    {
+        public ManagedServerProcess(Process process, ServerProfile profile)
+        {
+            Process = process;
+            Profile = profile;
+        }
+
+        public Process Process { get; }
+        public ServerProfile Profile { get; }
+        public bool ExpectedStop { get; set; }
+    }
+}

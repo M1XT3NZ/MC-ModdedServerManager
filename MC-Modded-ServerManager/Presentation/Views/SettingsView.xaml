@@ -1,0 +1,38 @@
+<UserControl x:Class="MC_Modded_ServerManager.Presentation.Views.SettingsView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <ScrollViewer VerticalScrollBarVisibility="Auto" Margin="4">
+        <StackPanel>
+            <Border Background="{StaticResource PanelBrush}" BorderBrush="{StaticResource BorderBrush}" BorderThickness="1" Padding="18" Margin="0,0,0,12">
+                <StackPanel>
+                    <TextBlock Text="Application Settings" Style="{StaticResource SectionTitleStyle}" />
+                    <TextBlock Text="Theme" Style="{StaticResource MutedTextStyle}" />
+                    <TextBox Text="{Binding Settings.Theme, UpdateSourceTrigger=PropertyChanged}" />
+                    <TextBlock Text="Default Java path" Style="{StaticResource MutedTextStyle}" />
+                    <TextBox Text="{Binding Settings.DefaultJavaPath, UpdateSourceTrigger=PropertyChanged}" />
+                    <TextBlock Text="Default backup directory" Style="{StaticResource MutedTextStyle}" />
+                    <TextBox Text="{Binding Settings.DefaultBackupDirectory, UpdateSourceTrigger=PropertyChanged}" />
+                    <TextBlock Text="Default server directory" Style="{StaticResource MutedTextStyle}" />
+                    <TextBox Text="{Binding Settings.DefaultServerDirectory, UpdateSourceTrigger=PropertyChanged}" />
+                    <TextBlock Text="Log retention days" Style="{StaticResource MutedTextStyle}" />
+                    <TextBox Text="{Binding Settings.LogRetentionDays, UpdateSourceTrigger=PropertyChanged}" Width="140" HorizontalAlignment="Left" />
+                    <WrapPanel>
+                        <CheckBox Content="Confirm before destructive operations" IsChecked="{Binding Settings.ConfirmBeforeDestructiveOperations}" />
+                        <CheckBox Content="Minimize to tray" IsChecked="{Binding Settings.MinimizeToTray}" />
+                        <CheckBox Content="Start with Windows" IsChecked="{Binding Settings.StartWithWindows}" />
+                    </WrapPanel>
+                    <Button Content="Save Settings" Style="{StaticResource AccentButtonStyle}" Command="{Binding SaveSettingsCommand}" HorizontalAlignment="Left" />
+                </StackPanel>
+            </Border>
+
+            <Border Background="{StaticResource PanelBrush}" BorderBrush="{StaticResource BorderBrush}" BorderThickness="1" Padding="18">
+                <StackPanel>
+                    <TextBlock Text="CurseForge API Key" Style="{StaticResource SectionTitleStyle}" />
+                    <TextBlock Text="The key is stored for the current Windows user with DPAPI protection." Style="{StaticResource MutedTextStyle}" />
+                    <TextBox Text="{Binding CurseForgeApiKeyInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,10,0,8" />
+                    <Button Content="Save API Key" Style="{StaticResource AccentButtonStyle}" Command="{Binding SaveApiKeyCommand}" HorizontalAlignment="Left" />
+                </StackPanel>
+            </Border>
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

@@ -1,0 +1,62 @@
+using MC_Modded_ServerManager.Core.Enums;
+
+namespace MC_Modded_ServerManager.Core.Models;
+
+public sealed class ServerProfile
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public string ServerName { get; set; } = "New Server";
+    public string ServerRootFolder { get; set; } = string.Empty;
+    public string JavaExecutablePath { get; set; } = "java";
+    public string JavaMemoryMin { get; set; } = "4G";
+    public string JavaMemoryMax { get; set; } = "8G";
+    public string ServerJarPath { get; set; } = string.Empty;
+    public string StartupScriptPath { get; set; } = string.Empty;
+    public string AdditionalJvmArguments { get; set; } = "nogui";
+    public string AdditionalServerArguments { get; set; } = string.Empty;
+    public string WorkingDirectory { get; set; } = string.Empty;
+    public bool UseStartupScript { get; set; }
+    public bool AutoStart { get; set; }
+    public bool AutoRestartOnCrash { get; set; } = true;
+    public bool ForceKillOnStopTimeout { get; set; } = false;
+    public int StopTimeoutSeconds { get; set; } = 60;
+    public RconSettings Rcon { get; set; } = new();
+    public CurseForgeModpackSettings CurseForge { get; set; } = new();
+    public BackupSettings Backup { get; set; } = new();
+    public RestartSchedule RestartSchedule { get; set; } = new();
+    public AdminMessageSettings AdminMessages { get; set; } = new();
+    public InstalledModpackVersion? InstalledModpack { get; set; }
+    public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
+    public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
+}
+
+public sealed class RconSettings
+{
+    public bool Enabled { get; set; }
+    public string Host { get; set; } = "127.0.0.1";
+    public int Port { get; set; } = 25575;
+    public string Password { get; set; } = string.Empty;
+}
+
+public sealed class ServerStopOptions
+{
+    public bool BroadcastWarning { get; init; } = true;
+    public string WarningMessage { get; init; } = "Server is stopping. Please disconnect safely.";
+    public bool SaveAll { get; init; } = true;
+    public bool ForceKillOnTimeout { get; init; }
+    public TimeSpan Timeout { get; init; } = TimeSpan.FromSeconds(60);
+}
+
+public sealed class ServerRuntimeState
+{
+    public Guid ServerId { get; set; }
+    public string ServerName { get; set; } = string.Empty;
+    public ServerStatus Status { get; set; } = ServerStatus.Offline;
+    public DateTimeOffset? StartedAt { get; set; }
+    public DateTimeOffset? LastStoppedAt { get; set; }
+    public DateTimeOffset? LastCrashAt { get; set; }
+    public string LastRestartReason { get; set; } = string.Empty;
+    public int? ProcessId { get; set; }
+    public string StatusMessage { get; set; } = "Offline";
+    public TimeSpan Uptime => StartedAt is null ? TimeSpan.Zero : DateTimeOffset.UtcNow - StartedAt.Value;
+}
