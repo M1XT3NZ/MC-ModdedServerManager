@@ -34,6 +34,8 @@ public sealed class CurseForgeModpackFile
     public int ProjectId { get; set; }
     public int FileId { get; set; }
     public int? ServerPackFileId { get; set; }
+    public int? ParentProjectFileId { get; set; }
+    public int? AlternateFileId { get; set; }
     public bool IsAvailable { get; set; } = true;
     public bool IsServerPack { get; set; }
     public string DisplayName { get; set; } = string.Empty;

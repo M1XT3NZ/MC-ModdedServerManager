@@ -16,6 +16,14 @@
                     <TextBox Text="{Binding Settings.DefaultServerDirectory, UpdateSourceTrigger=PropertyChanged}" />
                     <TextBlock Text="Log retention days" Style="{StaticResource MutedTextStyle}" />
                     <TextBox Text="{Binding Settings.LogRetentionDays, UpdateSourceTrigger=PropertyChanged}" Width="140" HorizontalAlignment="Left" />
+                    <TextBlock Text="Max concurrent downloads" Style="{StaticResource MutedTextStyle}" />
+                    <Slider Minimum="1"
+                            Maximum="20"
+                            TickFrequency="1"
+                            IsSnapToTickEnabled="True"
+                            Width="240"
+                            HorizontalAlignment="Left"
+                            Value="{Binding Settings.MaxConcurrentDownloads, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
                     <WrapPanel>
                         <CheckBox Content="Confirm before destructive operations" IsChecked="{Binding Settings.ConfirmBeforeDestructiveOperations}" />
                         <CheckBox Content="Minimize to tray" IsChecked="{Binding Settings.MinimizeToTray}" />

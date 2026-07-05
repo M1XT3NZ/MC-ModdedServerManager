@@ -139,8 +139,8 @@ public sealed partial class CurseForgeService : ICurseForgeService
                 var page = await GetAsync<CurseForgeResponse<List<FileDto>>>($"/v1/mods/{modpack.Value.ProjectId}/files?{query}", apiKey.Value, cancellationToken);
                 files.AddRange(page.Data.Select(file => MapFile(modpack.Value.ProjectId, file)));
 
-                var resultCount = page.Pagination?.ResultCount ?? page.Data.Count;
-                if (resultCount < pageSize)
+                var totalCount = page.Pagination?.TotalCount ?? files.Count;
+                if (page.Data.Count < pageSize || files.Count >= totalCount)
                 {
                     break;
                 }
@@ -153,6 +153,90 @@ public sealed partial class CurseForgeService : ICurseForgeService
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             return OperationResult<IReadOnlyList<CurseForgeModpackFile>>.Fail($"Failed to fetch modpack files: {ex.Message}", ex);
+        }
+    }
+
+    public async Task<OperationResult<IReadOnlyList<CurseForgeModpackFile>>> GetFilesAsync(int projectId, CancellationToken cancellationToken)
+    {
+        var apiKey = await GetRequiredApiKeyAsync(cancellationToken);
+        if (!apiKey.Success || apiKey.Value is null)
+        {
+            return OperationResult<IReadOnlyList<CurseForgeModpackFile>>.Fail(apiKey.Message);
+        }
+
+        try
+        {
+            var files = new List<CurseForgeModpackFile>();
+            var index = 0;
+            const int pageSize = 50;
+            while (true)
+            {
+                var page = await GetAsync<CurseForgeResponse<List<FileDto>>>($"/v1/mods/{projectId}/files?pageSize={pageSize}&index={index}", apiKey.Value, cancellationToken);
+                files.AddRange(page.Data.Select(file => MapFile(projectId, file)));
+
+                var totalCount = page.Pagination?.TotalCount ?? files.Count;
+                if (page.Data.Count < pageSize || files.Count >= totalCount)
+                {
+                    break;
+                }
+
+                index += pageSize;
+            }
+
+            return OperationResult<IReadOnlyList<CurseForgeModpackFile>>.Ok(files);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return OperationResult<IReadOnlyList<CurseForgeModpackFile>>.Fail($"Failed to fetch modpack files: {ex.Message}", ex);
+        }
+    }
+
+    public async Task<OperationResult<CurseForgeModpackFile>> GetLatestServerPackFileAsync(
+        int projectId,
+        CurseForgeModpackSettings settings,
+        CancellationToken cancellationToken)
+    {
+        var apiKey = await GetRequiredApiKeyAsync(cancellationToken);
+        if (!apiKey.Success || apiKey.Value is null)
+        {
+            return OperationResult<CurseForgeModpackFile>.Fail(apiKey.Message);
+        }
+
+        try
+        {
+            var mod = await GetAsync<CurseForgeResponse<ModDto>>($"/v1/mods/{projectId}", apiKey.Value, cancellationToken);
+            if (mod.Data.MainFileId > 0)
+            {
+                var mainFile = await GetFileAsync(apiKey.Value, projectId, mod.Data.MainFileId, cancellationToken);
+                if (mainFile.Success && mainFile.Value is not null)
+                {
+                    var resolvedMain = await ResolveServerPackFileAsync(apiKey.Value, mainFile.Value, cancellationToken);
+                    if (resolvedMain.Success && resolvedMain.Value is not null)
+                    {
+                        return resolvedMain;
+                    }
+                    _logger.LogDebug(
+                        "Main CurseForge file {ProjectId}/{MainFileId} did not resolve to a server pack: {Message}",
+                        projectId,
+                        mod.Data.MainFileId,
+                        resolvedMain.Message);
+                }
+            }
+
+            var fallbackFiles = await GetFilesAsync(projectId, cancellationToken);
+            if (!fallbackFiles.Success || fallbackFiles.Value is null)
+            {
+                return OperationResult<CurseForgeModpackFile>.Fail(fallbackFiles.Message, fallbackFiles.Exception);
+            }
+
+            var fallback = SelectLatestServerPackFile(fallbackFiles.Value, settings);
+            return fallback is null
+                ? OperationResult<CurseForgeModpackFile>.Fail("No compatible CurseForge file with a server pack download was found.")
+                : OperationResult<CurseForgeModpackFile>.Ok(fallback);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return OperationResult<CurseForgeModpackFile>.Fail($"Failed to fetch latest server pack file: {ex.Message}", ex);
         }
     }
 
@@ -170,6 +254,28 @@ public sealed partial class CurseForgeService : ICurseForgeService
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             return OperationResult<CurseForgeModpackFile>.Fail($"Failed to fetch CurseForge file {projectId}/{fileId}: {ex.Message}", ex);
+        }
+    }
+
+    public async Task<OperationResult<CurseForgeModpackFile>> ResolveServerPackFileAsync(
+        string apiKey,
+        CurseForgeModpackFile file,
+        CancellationToken cancellationToken)
+    {
+        if (IsServerPackFileCandidate(file))
+        {
+            return OperationResult<CurseForgeModpackFile>.Ok(file);
+        }
+
+        try
+        {
+            return await ResolveServerPackFileCoreAsync(apiKey, file, cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return OperationResult<CurseForgeModpackFile>.Fail(
+                $"Failed to resolve server pack for CurseForge file {file.ProjectId}/{file.FileId}: {ex.Message}",
+                ex);
         }
     }
 
@@ -209,11 +315,23 @@ public sealed partial class CurseForgeService : ICurseForgeService
             var downloadUrlResult = await GetDownloadUrlAsync(apiKey, file.ProjectId, file.FileId, cancellationToken);
             if (!downloadUrlResult.Success || string.IsNullOrWhiteSpace(downloadUrlResult.Value))
             {
-                var manual = await TryUseManualDownloadAsync(apiKey, file, destinationFolder, downloadUrlResult.Message, progress, cancellationToken);
-                return manual.Success ? manual : OperationResult<string>.Fail(manual.Message);
+                if (downloadUrlResult.Exception is HttpRequestException
+                    {
+                        StatusCode: System.Net.HttpStatusCode.Forbidden
+                    })
+                {
+                    downloadUrl = BuildEdgeFallbackUrl(file.FileId, GetDownloadFileName(file));
+                }
+                else
+                {
+                    var manual = await TryUseManualDownloadAsync(apiKey, file, destinationFolder, downloadUrlResult.Message, progress, cancellationToken);
+                    return manual.Success ? manual : OperationResult<string>.Fail(manual.Message);
+                }
             }
-
-            downloadUrl = downloadUrlResult.Value;
+            else
+            {
+                downloadUrl = downloadUrlResult.Value;
+            }
         }
 
         var destination = Path.Combine(destinationFolder, string.IsNullOrWhiteSpace(file.FileName) ? $"{file.FileId}.zip" : file.FileName);
@@ -434,7 +552,129 @@ public sealed partial class CurseForgeService : ICurseForgeService
             : releaseAndVersionFiltered
                 .OrderByDescending(file => file.FileDate)
                 .ThenByDescending(file => file.FileId)
-                .ToList();
+            .ToList();
+    }
+
+    private static CurseForgeModpackFile? SelectLatestServerPackFile(
+        IEnumerable<CurseForgeModpackFile> files,
+        CurseForgeModpackSettings settings)
+    {
+        var serverPackSettings = new CurseForgeModpackSettings
+        {
+            PreferredReleaseType = settings.PreferredReleaseType,
+            MinecraftVersion = settings.MinecraftVersion,
+            ModLoader = ModLoaderType.Unknown
+        };
+
+        return FilterCompatibleFiles(files, serverPackSettings)
+            .FirstOrDefault(IsServerPackFileCandidate);
+    }
+
+    private async Task<OperationResult<CurseForgeModpackFile>> ResolveServerPackFileCoreAsync(
+        string apiKey,
+        CurseForgeModpackFile file,
+        CancellationToken cancellationToken)
+    {
+        if (file.IsServerPack)
+        {
+            return OperationResult<CurseForgeModpackFile>.Ok(file);
+        }
+
+        if (file.ServerPackFileId is > 0)
+        {
+            var serverPack = await GetFileAsync(apiKey, file.ProjectId, file.ServerPackFileId.Value, cancellationToken);
+            if (serverPack.Success && serverPack.Value is not null)
+            {
+                return serverPack;
+            }
+        }
+
+        if (file.AlternateFileId is > 0)
+        {
+            var alternate = await GetFileAsync(apiKey, file.ProjectId, file.AlternateFileId.Value, cancellationToken);
+            if (alternate.Success && alternate.Value is not null)
+            {
+                return alternate;
+            }
+        }
+
+        var files = await GetFilesAsync(file.ProjectId, cancellationToken);
+        if (!files.Success || files.Value is null)
+        {
+            return OperationResult<CurseForgeModpackFile>.Fail(files.Message, files.Exception);
+        }
+
+        var related = files.Value
+            .Where(candidate => candidate.FileId != file.FileId)
+            .FirstOrDefault(candidate =>
+                candidate.ParentProjectFileId == file.FileId ||
+                candidate.AlternateFileId == file.FileId ||
+                candidate.ServerPackFileId == file.FileId ||
+                (file.AlternateFileId.HasValue && candidate.FileId == file.AlternateFileId.Value) ||
+                (file.ServerPackFileId.HasValue && candidate.FileId == file.ServerPackFileId.Value));
+
+        if (related is not null)
+        {
+            return OperationResult<CurseForgeModpackFile>.Ok(related);
+        }
+
+        var versionToken = ExtractVersionToken(file);
+        if (!string.IsNullOrWhiteSpace(versionToken))
+        {
+            var versionMatch = files.Value
+                .Where(candidate => candidate.FileId != file.FileId)
+                .FirstOrDefault(candidate =>
+                    IsServerPackFileCandidate(candidate) &&
+                    FileNameMatchesVersion(candidate, versionToken));
+
+            if (versionMatch is not null)
+            {
+                return OperationResult<CurseForgeModpackFile>.Ok(versionMatch);
+            }
+        }
+
+        return OperationResult<CurseForgeModpackFile>.Fail(
+            $"No CurseForge server pack file could be resolved for {file.ProjectId}/{file.FileId}.");
+    }
+
+    private static bool FileNameMatchesVersion(CurseForgeModpackFile file, string versionToken)
+    {
+        if (string.IsNullOrWhiteSpace(versionToken))
+        {
+            return false;
+        }
+
+        var candidates = new[] { file.FileName, file.DisplayName };
+        return candidates.Any(value =>
+            !string.IsNullOrWhiteSpace(value) &&
+            value.Contains(versionToken, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static bool IsServerPackFileCandidate(CurseForgeModpackFile file)
+    {
+        return file.IsServerPack || IsServerPackFileNameCandidate(file.FileName) || IsServerPackFileNameCandidate(file.DisplayName);
+    }
+
+    private static bool IsServerPackFileNameCandidate(string? value)
+        => !string.IsNullOrWhiteSpace(value) &&
+           value.StartsWith("server-", StringComparison.OrdinalIgnoreCase);
+
+    private static string ExtractVersionToken(CurseForgeModpackFile file)
+    {
+        var source = !string.IsNullOrWhiteSpace(file.FileName) ? file.FileName : file.DisplayName;
+        if (string.IsNullOrWhiteSpace(source))
+        {
+            return string.Empty;
+        }
+
+        var name = Path.GetFileNameWithoutExtension(source);
+        var lastDash = name.LastIndexOf('-');
+        if (lastDash < 0 || lastDash + 1 >= name.Length)
+        {
+            return string.Empty;
+        }
+
+        return name[(lastDash + 1)..].Trim();
     }
 
     private async Task<OperationResult<string>> GetRequiredApiKeyAsync(CancellationToken cancellationToken)
@@ -455,7 +695,7 @@ public sealed partial class CurseForgeService : ICurseForgeService
         var content = await response.Content.ReadAsStringAsync(cancellationToken);
         if (!response.IsSuccessStatusCode)
         {
-            throw new HttpRequestException(CreateHttpErrorMessage(response.StatusCode, url, content));
+            throw new HttpRequestException(CreateHttpErrorMessage(response.StatusCode, url, content), null, response.StatusCode);
         }
 
         return JsonSerializer.Deserialize<T>(content, _jsonOptions)
@@ -505,8 +745,12 @@ public sealed partial class CurseForgeService : ICurseForgeService
         ProjectId = projectId,
         FileId = dto.Id,
         ServerPackFileId = dto.ServerPackFileId,
+        ParentProjectFileId = dto.ParentProjectFileId,
+        AlternateFileId = dto.AlternateFileId,
         IsAvailable = dto.IsAvailable,
-        IsServerPack = dto.IsServerPack,
+        IsServerPack = dto.IsServerPack ||
+                       IsServerPackFileNameCandidate(dto.FileName) ||
+                       IsServerPackFileNameCandidate(dto.DisplayName),
         DisplayName = dto.DisplayName ?? dto.FileName ?? string.Empty,
         FileName = dto.FileName ?? $"{dto.Id}.zip",
         DownloadUrl = dto.DownloadUrl ?? string.Empty,
@@ -572,6 +816,18 @@ public sealed partial class CurseForgeService : ICurseForgeService
         return string.Join('&', parts);
     }
 
+    private static string GetDownloadFileName(CurseForgeModpackFile file)
+    {
+        return string.IsNullOrWhiteSpace(file.FileName) ? $"{file.FileId}.zip" : file.FileName;
+    }
+
+    private static string BuildEdgeFallbackUrl(int fileId, string fileName)
+    {
+        var firstPart = fileId / 1000;
+        var secondPart = fileId % 1000;
+        return $"https://edge.forgecdn.net/files/{firstPart}/{secondPart}/{Uri.EscapeDataString(fileName)}";
+    }
+
     private static int? ToCurseForgeModLoaderType(ModLoaderType loader) => loader switch
     {
         ModLoaderType.Forge => 1,
@@ -587,7 +843,7 @@ public sealed partial class CurseForgeService : ICurseForgeService
         var conciseBody = string.IsNullOrWhiteSpace(body) ? string.Empty : $" Response: {TrimForDisplay(body)}";
         if (url.Contains("/download-url", StringComparison.OrdinalIgnoreCase) && code is 401 or 403 or 404)
         {
-            return $"CurseForge did not allow an automated download URL for this file ({code}). This usually means the file author or project blocks third-party/API downloads; download restrictions are not bypassed.{conciseBody}";
+            return $"CurseForge did not allow an automated download URL for this file ({code}). This usually means the file author or project blocks third-party/API downloads.{conciseBody}";
         }
 
         return code switch
@@ -665,6 +921,7 @@ public sealed partial class CurseForgeService : ICurseForgeService
     private sealed class PaginationDto
     {
         public int ResultCount { get; set; }
+        public long TotalCount { get; set; }
     }
 
     private sealed class GameDto
@@ -676,6 +933,7 @@ public sealed partial class CurseForgeService : ICurseForgeService
     private sealed class ModDto
     {
         public int Id { get; set; }
+        public int MainFileId { get; set; }
         public string? Name { get; set; }
         public string? Slug { get; set; }
         public string? Summary { get; set; }
@@ -691,6 +949,8 @@ public sealed partial class CurseForgeService : ICurseForgeService
     {
         public int Id { get; set; }
         public int? ServerPackFileId { get; set; }
+        public int? ParentProjectFileId { get; set; }
+        public int? AlternateFileId { get; set; }
         public bool IsAvailable { get; set; } = true;
         public bool IsServerPack { get; set; }
         public string? DisplayName { get; set; }

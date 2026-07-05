@@ -1,3 +1,4 @@
+using System.IO;
 using System.Security.Cryptography;
 using System.Text;
 using MC_Modded_ServerManager.Core.Interfaces;
@@ -9,6 +10,10 @@ namespace MC_Modded_ServerManager.Application.Services;
 
 public sealed class SettingsService : ISettingsService
 {
+    private const int DefaultMaxConcurrentDownloads = 4;
+    private const int MinConcurrentDownloads = 1;
+    private const int MaxConcurrentDownloads = 20;
+
     private readonly LiteDbContext _context;
     private readonly AppDataPaths _paths;
     private readonly ILogger<SettingsService> _logger;
@@ -27,6 +32,9 @@ public sealed class SettingsService : ISettingsService
         lock (_gate)
         {
             var settings = _context.Settings.FindById(DefaultSettingsId()) ?? CreateDefaultSettings();
+            Normalize(settings);
+            settings.DefaultBackupDirectory = _paths.MigrateLegacyPath(settings.DefaultBackupDirectory);
+            settings.DefaultServerDirectory = NormalizeDefaultServerDirectory(settings.DefaultServerDirectory);
             _context.Settings.Upsert(settings);
             return Task.FromResult(settings);
         }
@@ -37,6 +45,9 @@ public sealed class SettingsService : ISettingsService
         cancellationToken.ThrowIfCancellationRequested();
         lock (_gate)
         {
+            Normalize(settings);
+            settings.DefaultBackupDirectory = _paths.MigrateLegacyPath(settings.DefaultBackupDirectory);
+            settings.DefaultServerDirectory = NormalizeDefaultServerDirectory(settings.DefaultServerDirectory);
             _context.Settings.Upsert(settings);
         }
 
@@ -85,9 +96,57 @@ public sealed class SettingsService : ISettingsService
     {
         Id = DefaultSettingsId(),
         DefaultBackupDirectory = _paths.Backups,
-        DefaultServerDirectory = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
-        DefaultJavaPath = "java"
+        DefaultServerDirectory = _paths.Servers,
+        DefaultJavaPath = "java",
+        MaxConcurrentDownloads = DefaultMaxConcurrentDownloads
     };
 
     private static Guid DefaultSettingsId() => Guid.Parse("06993b95-d85f-4fc6-9c9f-462b95cfd6db");
+
+    private string NormalizeDefaultServerDirectory(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return _paths.Servers;
+        }
+
+        try
+        {
+            if (IsLegacyDefaultServerDirectory(path))
+            {
+                return _paths.Servers;
+            }
+
+            return _paths.MigrateLegacyPath(path);
+        }
+        catch
+        {
+            return _paths.Servers;
+        }
+    }
+
+    private static bool IsLegacyDefaultServerDirectory(string path)
+    {
+        var documents = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+        var legacyDirectories = new[]
+        {
+            documents,
+            Path.Combine(documents, "MinecraftServers")
+        };
+
+        var fullPath = Path.GetFullPath(path);
+        return legacyDirectories.Any(candidate =>
+            string.Equals(fullPath, Path.GetFullPath(candidate), StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static void Normalize(AppSettings settings)
+    {
+        if (settings.MaxConcurrentDownloads <= 0)
+        {
+            settings.MaxConcurrentDownloads = DefaultMaxConcurrentDownloads;
+            return;
+        }
+
+        settings.MaxConcurrentDownloads = Math.Clamp(settings.MaxConcurrentDownloads, MinConcurrentDownloads, MaxConcurrentDownloads);
+    }
 }

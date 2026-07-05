@@ -8,6 +8,7 @@ public sealed class AppSettings
     public string DefaultBackupDirectory { get; set; } = string.Empty;
     public string DefaultServerDirectory { get; set; } = string.Empty;
     public int LogRetentionDays { get; set; } = 14;
+    public int MaxConcurrentDownloads { get; set; } = 4;
     public bool ConfirmBeforeDestructiveOperations { get; set; } = true;
     public bool MinimizeToTray { get; set; }
     public bool StartWithWindows { get; set; }

@@ -13,12 +13,18 @@ public sealed class ServerProcessService : IServerProcessService
     private readonly ConcurrentDictionary<Guid, ManagedServerProcess> _processes = new();
     private readonly ConcurrentDictionary<Guid, ServerRuntimeState> _states = new();
     private readonly ILogService _logService;
+    private readonly IJavaRuntimeService _javaRuntimeService;
     private readonly IRconService _rconService;
     private readonly ILogger<ServerProcessService> _logger;
 
-    public ServerProcessService(ILogService logService, IRconService rconService, ILogger<ServerProcessService> logger)
+    public ServerProcessService(
+        ILogService logService,
+        IJavaRuntimeService javaRuntimeService,
+        IRconService rconService,
+        ILogger<ServerProcessService> logger)
     {
         _logService = logService;
+        _javaRuntimeService = javaRuntimeService;
         _rconService = rconService;
         _logger = logger;
     }
@@ -53,7 +59,14 @@ public sealed class ServerProcessService : IServerProcessService
         try
         {
             SetState(profile, ServerStatus.Starting, "Starting");
-            var startInfo = CreateStartInfo(profile);
+            var javaRuntime = await _javaRuntimeService.ResolveAsync(profile, cancellationToken);
+            if (!javaRuntime.Success || javaRuntime.Value is null)
+            {
+                SetState(profile, ServerStatus.Offline, "Start failed");
+                return OperationResult.Fail(javaRuntime.Message);
+            }
+
+            var startInfo = CreateStartInfo(profile, javaRuntime.Value);
             var process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
             if (!process.Start())
             {
@@ -64,8 +77,8 @@ public sealed class ServerProcessService : IServerProcessService
             var managed = new ManagedServerProcess(process, profile);
             _processes[profile.Id] = managed;
 
-            process.OutputDataReceived += (_, e) => AppendLog(profile, "stdout", e.Data);
-            process.ErrorDataReceived += (_, e) => AppendLog(profile, "stderr", e.Data);
+            process.OutputDataReceived += (_, e) => AppendProcessOutput(profile, "stdout", e.Data);
+            process.ErrorDataReceived += (_, e) => AppendProcessOutput(profile, "stderr", e.Data);
             process.Exited += async (_, _) => await OnProcessExitedAsync(profile, managed);
             process.BeginOutputReadLine();
             process.BeginErrorReadLine();
@@ -228,15 +241,16 @@ public sealed class ServerProcessService : IServerProcessService
             return OperationResult.Fail("Server root folder does not exist.");
         }
 
-        var workingDirectory = ResolveWorkingDirectory(profile);
+        var useStartupScript = ShouldUseStartupScript(profile);
+        var workingDirectory = ResolveWorkingDirectory(profile, useStartupScript);
         if (!Directory.Exists(workingDirectory))
         {
             return OperationResult.Fail("Working directory does not exist.");
         }
 
-        if (profile.UseStartupScript)
+        if (useStartupScript)
         {
-            var scriptPath = ResolvePath(profile.StartupScriptPath, profile.ServerRootFolder);
+            var scriptPath = ResolveStartupScriptPath(profile);
             if (string.IsNullOrWhiteSpace(scriptPath) || !File.Exists(scriptPath))
             {
                 return OperationResult.Fail("Startup script path does not exist.");
@@ -254,16 +268,22 @@ public sealed class ServerProcessService : IServerProcessService
         return OperationResult.Ok();
     }
 
-    private static ProcessStartInfo CreateStartInfo(ServerProfile profile)
+    private static ProcessStartInfo CreateStartInfo(ServerProfile profile, JavaRuntimeResolution javaRuntime)
     {
-        var workingDirectory = ResolveWorkingDirectory(profile);
-        if (profile.UseStartupScript)
+        var useStartupScript = ShouldUseStartupScript(profile);
+        var workingDirectory = ResolveWorkingDirectory(profile, useStartupScript);
+        if (useStartupScript)
         {
-            var scriptPath = ResolvePath(profile.StartupScriptPath, profile.ServerRootFolder);
+            var scriptPath = ResolveStartupScriptPath(profile);
+            if (string.IsNullOrWhiteSpace(scriptPath))
+            {
+                throw new InvalidOperationException("Startup script path does not exist.");
+            }
+
             var extension = Path.GetExtension(scriptPath).ToLowerInvariant();
             if (extension is ".bat" or ".cmd")
             {
-                return new ProcessStartInfo
+                var commandStartInfo = new ProcessStartInfo
                 {
                     FileName = "cmd.exe",
                     Arguments = $"/c \"{scriptPath}\"",
@@ -274,9 +294,11 @@ public sealed class ServerProcessService : IServerProcessService
                     UseShellExecute = false,
                     CreateNoWindow = true
                 };
+                ApplyJavaEnvironment(commandStartInfo, javaRuntime);
+                return commandStartInfo;
             }
 
-            return new ProcessStartInfo
+            var scriptStartInfo = new ProcessStartInfo
             {
                 FileName = scriptPath,
                 WorkingDirectory = workingDirectory,
@@ -286,6 +308,8 @@ public sealed class ServerProcessService : IServerProcessService
                 UseShellExecute = false,
                 CreateNoWindow = true
             };
+            ApplyJavaEnvironment(scriptStartInfo, javaRuntime);
+            return scriptStartInfo;
         }
 
         var jarPath = ResolvePath(profile.ServerJarPath, profile.ServerRootFolder);
@@ -308,9 +332,9 @@ public sealed class ServerProcessService : IServerProcessService
             args.Add(profile.AdditionalServerArguments);
         }
 
-        return new ProcessStartInfo
+        var javaStartInfo = new ProcessStartInfo
         {
-            FileName = string.IsNullOrWhiteSpace(profile.JavaExecutablePath) ? "java" : profile.JavaExecutablePath,
+            FileName = javaRuntime.ExecutablePath,
             Arguments = string.Join(' ', args),
             WorkingDirectory = workingDirectory,
             RedirectStandardInput = true,
@@ -319,6 +343,8 @@ public sealed class ServerProcessService : IServerProcessService
             UseShellExecute = false,
             CreateNoWindow = true
         };
+        ApplyJavaEnvironment(javaStartInfo, javaRuntime);
+        return javaStartInfo;
     }
 
     private async Task OnProcessExitedAsync(ServerProfile profile, ManagedServerProcess managed)
@@ -408,10 +434,39 @@ public sealed class ServerProcessService : IServerProcessService
         });
     }
 
-    private static string ResolveWorkingDirectory(ServerProfile profile) =>
-        string.IsNullOrWhiteSpace(profile.WorkingDirectory)
+    private void AppendProcessOutput(ServerProfile profile, string source, string? message)
+    {
+        if (string.IsNullOrWhiteSpace(message))
+        {
+            return;
+        }
+
+        _logService.Append(new ServerLogEntry
+        {
+            ServerId = profile.Id,
+            ServerName = profile.ServerName,
+            Source = source,
+            Kind = LogEntryKind.Activity,
+            Message = message
+        });
+    }
+
+    private static string ResolveWorkingDirectory(ServerProfile profile, bool useStartupScript)
+    {
+        if (useStartupScript)
+        {
+            var scriptPath = ResolveStartupScriptPath(profile);
+            var scriptDirectory = string.IsNullOrWhiteSpace(scriptPath) ? null : Path.GetDirectoryName(scriptPath);
+            if (!string.IsNullOrWhiteSpace(scriptDirectory))
+            {
+                return scriptDirectory;
+            }
+        }
+
+        return string.IsNullOrWhiteSpace(profile.WorkingDirectory)
             ? profile.ServerRootFolder
             : ResolvePath(profile.WorkingDirectory, profile.ServerRootFolder);
+    }
 
     private static string ResolvePath(string path, string root)
     {
@@ -421,6 +476,55 @@ public sealed class ServerProcessService : IServerProcessService
         }
 
         return Path.IsPathRooted(path) ? Path.GetFullPath(path) : Path.GetFullPath(Path.Combine(root, path));
+    }
+
+    private static bool ShouldUseStartupScript(ServerProfile profile)
+    {
+        var scriptPath = ResolveStartupScriptPath(profile);
+        if (string.IsNullOrWhiteSpace(scriptPath))
+        {
+            return false;
+        }
+
+        if (profile.UseStartupScript)
+        {
+            return true;
+        }
+
+        var jarPath = ResolvePath(profile.ServerJarPath, profile.ServerRootFolder);
+        return string.IsNullOrWhiteSpace(jarPath) || !File.Exists(jarPath);
+    }
+
+    private static string? ResolveStartupScriptPath(ServerProfile profile)
+    {
+        if (string.IsNullOrWhiteSpace(profile.StartupScriptPath))
+        {
+            return null;
+        }
+
+        var path = ResolvePath(profile.StartupScriptPath, profile.ServerRootFolder);
+        return string.IsNullOrWhiteSpace(path) ? null : path;
+    }
+
+    private static void ApplyJavaEnvironment(ProcessStartInfo startInfo, JavaRuntimeResolution javaRuntime)
+    {
+        startInfo.Environment["ATM10_JAVA"] = javaRuntime.ExecutablePath;
+
+        if (string.IsNullOrWhiteSpace(javaRuntime.JavaHome))
+        {
+            return;
+        }
+
+        startInfo.Environment["JAVA_HOME"] = javaRuntime.JavaHome;
+        if (!string.IsNullOrWhiteSpace(javaRuntime.JavaBinDirectory))
+        {
+            var existingPath = startInfo.Environment.TryGetValue("PATH", out var path)
+                ? path
+                : Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+            startInfo.Environment["PATH"] = string.IsNullOrWhiteSpace(existingPath)
+                ? javaRuntime.JavaBinDirectory
+                : string.Join(Path.PathSeparator, javaRuntime.JavaBinDirectory, existingPath);
+        }
     }
 
     private sealed class ManagedServerProcess

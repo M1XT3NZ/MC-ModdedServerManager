@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.IO;
+using System.Text.RegularExpressions;
 using System.Windows;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
@@ -8,6 +9,7 @@ using MC_Modded_ServerManager.Core.Enums;
 using MC_Modded_ServerManager.Core.Interfaces;
 using MC_Modded_ServerManager.Core.Models;
 using MC_Modded_ServerManager.Infrastructure.Storage;
+using MC_Modded_ServerManager.Presentation.Views;
 using Microsoft.Extensions.Logging;
 
 namespace MC_Modded_ServerManager.Presentation.ViewModels;
@@ -25,6 +27,8 @@ public sealed partial class MainViewModel : ObservableObject
     private readonly ILogService _logService;
     private readonly AppDataPaths _paths;
     private readonly ILogger<MainViewModel> _logger;
+    private readonly Dictionary<Guid, string> _lastAutofilledCurseForgeReferences = new();
+    private CancellationTokenSource? _curseForgeAutofillCancellation;
 
     [ObservableProperty]
     [NotifyCanExecuteChangedFor(nameof(StartCommand))]
@@ -142,12 +146,22 @@ public sealed partial class MainViewModel : ObservableObject
         Profiles.Clear();
         foreach (var profile in profiles)
         {
+            if (profile.CurseForge.Enabled && !string.IsNullOrWhiteSpace(profile.CurseForge.ModpackReference))
+            {
+                await EnsureCurseForgeMetadataAsync(profile, CancellationToken.None);
+            }
+
+            if (MigrateProfilePaths(profile))
+            {
+                await _profileRepository.SaveAsync(profile, CancellationToken.None);
+            }
+
             Profiles.Add(profile);
         }
 
         if (Profiles.Count == 0)
         {
-            var profile = CreateDefaultProfile();
+            var profile = CreateProfile("New Server");
             await _profileRepository.SaveAsync(profile, CancellationToken.None);
             Profiles.Add(profile);
         }
@@ -182,7 +196,18 @@ public sealed partial class MainViewModel : ObservableObject
     [RelayCommand]
     private async Task NewProfileAsync()
     {
-        var profile = CreateDefaultProfile();
+        var baseDirectory = GetDefaultServerBaseDirectory();
+        var dialog = new NewProfileDialogWindow(baseDirectory)
+        {
+            Owner = System.Windows.Application.Current?.MainWindow
+        };
+
+        if (dialog.ShowDialog() != true)
+        {
+            return;
+        }
+
+        var profile = CreateProfile(dialog.ProfileName);
         await _profileRepository.SaveAsync(profile, CancellationToken.None);
         Profiles.Add(profile);
         SelectedProfile = profile;
@@ -357,6 +382,8 @@ public sealed partial class MainViewModel : ObservableObject
 
         await RunBusyAsync("Testing CurseForge", async token =>
         {
+            await EnsureCurseForgeMetadataAsync(token);
+
             var apiKey = await _curseForgeService.ValidateApiKeyAsync(token);
             if (!apiKey.Success)
             {
@@ -400,6 +427,8 @@ public sealed partial class MainViewModel : ObservableObject
 
         await RunBusyAsync("Checking for updates", async token =>
         {
+            await EnsureCurseForgeMetadataAsync(token);
+
             var result = await _modpackUpdateService.CheckForUpdateAsync(SelectedProfile, token);
             LatestUpdateMessage = result.Success && result.Value is not null ? result.Value.Message : result.Message;
             return result.Success ? OperationResult.Ok(LatestUpdateMessage) : OperationResult.Fail(result.Message, result.Exception);
@@ -418,6 +447,8 @@ public sealed partial class MainViewModel : ObservableObject
         SelectedProfile.CurseForge.UpdateStrategy = UpdateStrategy.StagingPreview;
         await RunBusyAsync("Preparing update preview", async token =>
         {
+            await EnsureCurseForgeMetadataAsync(token);
+
             var result = await _modpackUpdateService.UpdateServerAsync(SelectedProfile, new ModpackUpdateRequest(), CreateProgress(), token);
             UpdatePreview.Clear();
             if (result.Value is not null)
@@ -452,6 +483,8 @@ public sealed partial class MainViewModel : ObservableObject
 
         await RunBusyAsync("Updating server", async token =>
         {
+            await EnsureCurseForgeMetadataAsync(token);
+
             var result = await _modpackUpdateService.UpdateServerAsync(SelectedProfile, new ModpackUpdateRequest
             {
                 RestartAfterUpdate = SelectedProfile.CurseForge.RestartAfterUpdate
@@ -495,6 +528,109 @@ public sealed partial class MainViewModel : ObservableObject
         await _settingsService.SetCurseForgeApiKeyAsync(CurseForgeApiKeyInput, CancellationToken.None);
         CurseForgeApiKeyInput = string.Empty;
         StatusMessage = "CurseForge API key saved with Windows DPAPI protection.";
+    }
+
+    public async Task EnsureCurseForgeMetadataAsync(CancellationToken cancellationToken)
+    {
+        if (SelectedProfile is null)
+        {
+            return;
+        }
+
+        await EnsureCurseForgeMetadataAsync(SelectedProfile, cancellationToken);
+    }
+
+    private async Task EnsureCurseForgeMetadataAsync(ServerProfile profile, CancellationToken cancellationToken)
+    {
+        var reference = profile.CurseForge.ModpackReference?.Trim();
+        if (string.IsNullOrWhiteSpace(reference))
+        {
+            return;
+        }
+
+        var profileId = profile.Id;
+        var referenceChanged = !_lastAutofilledCurseForgeReferences.TryGetValue(profileId, out var cachedReference) ||
+                               !string.Equals(cachedReference, reference, StringComparison.OrdinalIgnoreCase);
+
+        if (!referenceChanged &&
+            profile.CurseForge.ProjectId.HasValue &&
+            !string.IsNullOrWhiteSpace(profile.CurseForge.MinecraftVersion))
+        {
+            return;
+        }
+
+        _curseForgeAutofillCancellation?.Cancel();
+        var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        _curseForgeAutofillCancellation = linkedCts;
+
+        try
+        {
+            await Task.Delay(300, linkedCts.Token);
+
+            var lookupProfile = new ServerProfile
+            {
+                CurseForge = new CurseForgeModpackSettings
+                {
+                    ModpackReference = reference
+                }
+            };
+
+            var modpack = await _curseForgeService.ResolveModpackAsync(lookupProfile, linkedCts.Token);
+            if (!modpack.Success || modpack.Value is null)
+            {
+                return;
+            }
+
+            if (!string.Equals(profile.CurseForge.ModpackReference?.Trim(), reference, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            profile.CurseForge.ProjectId = modpack.Value.ProjectId;
+
+            var latestServerPack = await _curseForgeService.GetLatestServerPackFileAsync(
+                modpack.Value.ProjectId,
+                new CurseForgeModpackSettings
+                {
+                    PreferredReleaseType = profile.CurseForge.PreferredReleaseType,
+                    ModLoader = ModLoaderType.Unknown
+                },
+                linkedCts.Token);
+
+            var minecraftVersion = latestServerPack.Success && latestServerPack.Value is not null
+                ? ExtractMinecraftVersion(latestServerPack.Value.GameVersions)
+                : string.Empty;
+
+            if (!string.IsNullOrWhiteSpace(minecraftVersion))
+            {
+                profile.CurseForge.MinecraftVersion = minecraftVersion;
+            }
+            else if (referenceChanged)
+            {
+                profile.CurseForge.MinecraftVersion = string.Empty;
+            }
+
+            _lastAutofilledCurseForgeReferences[profileId] = reference;
+            await _profileRepository.SaveAsync(profile, CancellationToken.None);
+            if (SelectedProfile?.Id == profileId)
+            {
+                OnPropertyChanged(nameof(SelectedProfile));
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "CurseForge metadata autofill failed");
+        }
+        finally
+        {
+            if (ReferenceEquals(_curseForgeAutofillCancellation, linkedCts))
+            {
+                _curseForgeAutofillCancellation = null;
+            }
+        }
     }
 
     [RelayCommand(CanExecute = nameof(HasSelectedProfile))]
@@ -636,22 +772,97 @@ public sealed partial class MainViewModel : ObservableObject
     private bool CanRunProfileCommand() => SelectedProfile is not null && !IsBusy;
     private bool CanRestoreBackup() => SelectedProfile is not null && SelectedBackup is not null && !IsBusy;
 
-    private ServerProfile CreateDefaultProfile()
+    private ServerProfile CreateProfile(string profileName)
     {
-        var serverRoot = string.IsNullOrWhiteSpace(Settings.DefaultServerDirectory)
-            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "MinecraftServers", "NewServer")
-            : Path.Combine(Settings.DefaultServerDirectory, "NewServer");
+        var cleanName = SanitizeProfileFolderName(profileName);
+        var serverRootBase = GetDefaultServerBaseDirectory();
+        var serverRoot = Path.Combine(serverRootBase, cleanName);
+        var backupDirectory = Path.Combine(_paths.Backups, cleanName);
+        Directory.CreateDirectory(serverRoot);
+        Directory.CreateDirectory(backupDirectory);
 
         return new ServerProfile
         {
-            ServerName = "New Server",
+            ServerName = string.IsNullOrWhiteSpace(profileName) ? cleanName : profileName.Trim(),
             ServerRootFolder = serverRoot,
             WorkingDirectory = serverRoot,
             JavaExecutablePath = string.IsNullOrWhiteSpace(Settings.DefaultJavaPath) ? "java" : Settings.DefaultJavaPath,
             Backup = new BackupSettings
             {
-                BackupDirectory = Path.Combine(_paths.Backups, "New Server")
+                BackupDirectory = backupDirectory
             }
         };
+    }
+
+    private string GetDefaultServerBaseDirectory()
+    {
+        var configured = Settings.DefaultServerDirectory;
+        if (string.IsNullOrWhiteSpace(configured))
+        {
+            return _paths.Servers;
+        }
+
+        try
+        {
+            var documents = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+            var legacyDirectories = new[]
+            {
+                documents,
+                Path.Combine(documents, "MinecraftServers")
+            };
+
+            var fullPath = Path.GetFullPath(configured);
+            if (legacyDirectories.Any(candidate =>
+                    string.Equals(fullPath, Path.GetFullPath(candidate), StringComparison.OrdinalIgnoreCase)))
+            {
+                return _paths.Servers;
+            }
+        }
+        catch
+        {
+            return _paths.Servers;
+        }
+
+        return configured;
+    }
+
+    private bool MigrateProfilePaths(ServerProfile profile)
+    {
+        var migratedBackupDirectory = _paths.MigrateLegacyPath(profile.Backup.BackupDirectory);
+        if (!string.Equals(migratedBackupDirectory, profile.Backup.BackupDirectory, StringComparison.OrdinalIgnoreCase))
+        {
+            profile.Backup.BackupDirectory = migratedBackupDirectory;
+            if (!string.IsNullOrWhiteSpace(migratedBackupDirectory))
+            {
+                Directory.CreateDirectory(migratedBackupDirectory);
+            }
+            return true;
+        }
+
+        return false;
+    }
+
+    private static string SanitizeProfileFolderName(string profileName)
+    {
+        var fallback = "New Server";
+        var candidate = string.IsNullOrWhiteSpace(profileName) ? fallback : profileName.Trim();
+        var invalid = Path.GetInvalidFileNameChars();
+        var sanitized = new string(candidate.Select(ch => invalid.Contains(ch) ? '_' : ch).ToArray()).Trim();
+        sanitized = sanitized.TrimEnd('.', ' ');
+        return string.IsNullOrWhiteSpace(sanitized) ? fallback : sanitized;
+    }
+
+    private static string? ExtractMinecraftVersion(IEnumerable<string> gameVersions)
+    {
+        foreach (var version in gameVersions)
+        {
+            var match = Regex.Match(version ?? string.Empty, @"\d+\.\d+(?:\.\d+)?");
+            if (match.Success)
+            {
+                return match.Value;
+            }
+        }
+
+        return null;
     }
 }

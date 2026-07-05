@@ -5,6 +5,7 @@ using MC_Modded_ServerManager.Core.Interfaces;
 using MC_Modded_ServerManager.Data.Repositories;
 using MC_Modded_ServerManager.Infrastructure.Backups;
 using MC_Modded_ServerManager.Infrastructure.CurseForge;
+using MC_Modded_ServerManager.Infrastructure.Java;
 using MC_Modded_ServerManager.Infrastructure.Logging;
 using MC_Modded_ServerManager.Infrastructure.ProcessManagement;
 using MC_Modded_ServerManager.Infrastructure.Rcon;
@@ -29,7 +30,7 @@ public partial class App : System.Windows.Application
             .UseSerilog((_, logger) =>
             {
                 var logDirectory = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
                     "ModdedMinecraftServerManager",
                     "logs");
                 Directory.CreateDirectory(logDirectory);
@@ -50,12 +51,18 @@ public partial class App : System.Windows.Application
                     client.Timeout = TimeSpan.FromMinutes(10);
                 });
 
+                services.AddHttpClient(JavaRuntimeService.HttpClientName, client =>
+                {
+                    client.Timeout = TimeSpan.FromMinutes(20);
+                });
+
                 services.AddSingleton<AppDataPaths>();
                 services.AddSingleton<LiteDbContext>();
                 services.AddSingleton<IServerProfileRepository, ServerProfileRepository>();
                 services.AddSingleton<ISettingsService, SettingsService>();
                 services.AddSingleton<ILogService, LogService>();
                 services.AddSingleton<IRconService, RconService>();
+                services.AddSingleton<IJavaRuntimeService, JavaRuntimeService>();
                 services.AddSingleton<IServerProcessService, ServerProcessService>();
                 services.AddSingleton<IBackupService, BackupService>();
                 services.AddSingleton<ICurseForgeService, CurseForgeService>();

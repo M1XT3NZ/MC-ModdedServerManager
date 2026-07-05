@@ -17,12 +17,14 @@
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
-                        <TextBox Text="{Binding ManualDownloadsDirectory}" IsReadOnly="True" />
+                        <TextBox Text="{Binding ManualDownloadsDirectory, Mode=OneWay}" IsReadOnly="True" />
                         <Button Grid.Column="1" Content="Open Folder" Command="{Binding OpenManualDownloadsFolderCommand}" />
                     </Grid>
                     <CheckBox Content="Enable CurseForge integration" IsChecked="{Binding SelectedProfile.CurseForge.Enabled}" />
                     <TextBlock Text="Modpack URL, slug, or project ID" Style="{StaticResource MutedTextStyle}" />
-                    <TextBox Text="{Binding SelectedProfile.CurseForge.ModpackReference, UpdateSourceTrigger=PropertyChanged}" />
+                    <TextBox x:Name="ModpackReferenceBox"
+                             Text="{Binding SelectedProfile.CurseForge.ModpackReference, UpdateSourceTrigger=PropertyChanged}"
+                             LostFocus="ModpackReferenceBox_LostFocus" />
                     <TextBlock Text="Project ID" Style="{StaticResource MutedTextStyle}" />
                     <TextBox Text="{Binding SelectedProfile.CurseForge.ProjectId, UpdateSourceTrigger=PropertyChanged}" />
                     <TextBlock Text="Pinned file ID" Style="{StaticResource MutedTextStyle}" />
