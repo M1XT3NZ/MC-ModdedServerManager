@@ -34,6 +34,17 @@ public sealed class SettingsService : ISettingsService
             var settings = _context.Settings.FindById(DefaultSettingsId()) ?? CreateDefaultSettings();
             Normalize(settings);
             settings.DefaultBackupDirectory = _paths.MigrateLegacyPath(settings.DefaultBackupDirectory);
+            if (!settings.LegacyServerDirectoryMigrated)
+            {
+                // One-time move away from the old Documents default; later user choices are kept as entered.
+                if (IsLegacyDefaultServerDirectory(settings.DefaultServerDirectory))
+                {
+                    settings.DefaultServerDirectory = _paths.Servers;
+                }
+
+                settings.LegacyServerDirectoryMigrated = true;
+            }
+
             settings.DefaultServerDirectory = NormalizeDefaultServerDirectory(settings.DefaultServerDirectory);
             _context.Settings.Upsert(settings);
             return Task.FromResult(settings);
@@ -57,7 +68,7 @@ public sealed class SettingsService : ISettingsService
     public async Task<string?> GetCurseForgeApiKeyAsync(CancellationToken cancellationToken)
     {
         var settings = await GetAsync(cancellationToken);
-        if (string.IsNullOrWhiteSpace(settings.ProtectedCurseForgeApiKey))
+        if (string.IsNullOrWhiteSpace(settings.ProtectedCurseForgeApiKey) || !OperatingSystem.IsWindows())
         {
             return null;
         }
@@ -84,6 +95,11 @@ public sealed class SettingsService : ISettingsService
         }
         else
         {
+            if (!OperatingSystem.IsWindows())
+            {
+                throw new PlatformNotSupportedException("Storing the CurseForge API key requires Windows (DPAPI).");
+            }
+
             var bytes = Encoding.UTF8.GetBytes(apiKey.Trim());
             var protectedBytes = ProtectedData.Protect(bytes, null, DataProtectionScope.CurrentUser);
             settings.ProtectedCurseForgeApiKey = Convert.ToBase64String(protectedBytes);
@@ -97,6 +113,7 @@ public sealed class SettingsService : ISettingsService
         Id = DefaultSettingsId(),
         DefaultBackupDirectory = _paths.Backups,
         DefaultServerDirectory = _paths.Servers,
+        LegacyServerDirectoryMigrated = true,
         DefaultJavaPath = "java",
         MaxConcurrentDownloads = DefaultMaxConcurrentDownloads
     };
@@ -112,11 +129,6 @@ public sealed class SettingsService : ISettingsService
 
         try
         {
-            if (IsLegacyDefaultServerDirectory(path))
-            {
-                return _paths.Servers;
-            }
-
             return _paths.MigrateLegacyPath(path);
         }
         catch
@@ -127,6 +139,11 @@ public sealed class SettingsService : ISettingsService
 
     private static bool IsLegacyDefaultServerDirectory(string path)
     {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return false;
+        }
+
         var documents = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
         var legacyDirectories = new[]
         {
@@ -134,7 +151,16 @@ public sealed class SettingsService : ISettingsService
             Path.Combine(documents, "MinecraftServers")
         };
 
-        var fullPath = Path.GetFullPath(path);
+        string fullPath;
+        try
+        {
+            fullPath = Path.GetFullPath(path);
+        }
+        catch
+        {
+            return false;
+        }
+
         return legacyDirectories.Any(candidate =>
             string.Equals(fullPath, Path.GetFullPath(candidate), StringComparison.OrdinalIgnoreCase));
     }

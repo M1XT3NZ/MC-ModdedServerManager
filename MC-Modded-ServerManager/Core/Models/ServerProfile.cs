@@ -12,8 +12,8 @@ public sealed class ServerProfile
     public string JavaMemoryMax { get; set; } = "8G";
     public string ServerJarPath { get; set; } = string.Empty;
     public string StartupScriptPath { get; set; } = string.Empty;
-    public string AdditionalJvmArguments { get; set; } = "nogui";
-    public string AdditionalServerArguments { get; set; } = string.Empty;
+    public string AdditionalJvmArguments { get; set; } = string.Empty;
+    public string AdditionalServerArguments { get; set; } = "nogui";
     public string WorkingDirectory { get; set; } = string.Empty;
     public bool UseStartupScript { get; set; }
     public bool AutoStart { get; set; }
@@ -58,5 +58,13 @@ public sealed class ServerRuntimeState
     public string LastRestartReason { get; set; } = string.Empty;
     public int? ProcessId { get; set; }
     public string StatusMessage { get; set; } = "Offline";
+
+    /// <summary>Players online, or null while unknown (server not running or not finished starting).</summary>
+    public int? OnlinePlayers { get; set; }
+    public int? MaxPlayers { get; set; }
+    public List<string> Players { get; set; } = new();
+    public string PlayerSummary => OnlinePlayers is null
+        ? "Unknown"
+        : $"{OnlinePlayers} / {(MaxPlayers?.ToString() ?? "?")}";
     public TimeSpan Uptime => StartedAt is null ? TimeSpan.Zero : DateTimeOffset.UtcNow - StartedAt.Value;
 }

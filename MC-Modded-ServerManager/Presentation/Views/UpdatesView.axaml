@@ -1,0 +1,130 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:conv="using:MC_Modded_ServerManager.Presentation.Converters"
+             x:Class="MC_Modded_ServerManager.Presentation.Views.UpdatesView">
+    <Grid ColumnDefinitions="420,16,*" Margin="0,0,0,20">
+
+        <!-- Configuration -->
+        <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="0,0,12,0">
+            <StackPanel>
+                <Border Classes="card">
+                    <StackPanel>
+                        <Grid ColumnDefinitions="*,Auto">
+                            <StackPanel>
+                                <TextBlock Text="CurseForge modpack" Classes="section-title" />
+                                <TextBlock Text="The pack this server tracks." Classes="section-hint" />
+                            </StackPanel>
+                            <ToggleSwitch Grid.Column="1" IsChecked="{Binding SelectedProfile.CurseForge.Enabled}" OnContent="On" OffContent="Off" VerticalAlignment="Top" />
+                        </Grid>
+                        <StackPanel IsEnabled="{Binding SelectedProfile.CurseForge.Enabled}">
+                            <TextBlock Text="Modpack URL, slug, or project ID" Classes="field-label" />
+                            <TextBox x:Name="ModpackReferenceBox"
+                                     Text="{Binding SelectedProfile.CurseForge.ModpackReference}"
+                                     PlaceholderText="https://www.curseforge.com/minecraft/modpacks/..."
+                                     LostFocus="ModpackReferenceBox_LostFocus" />
+                            <Grid ColumnDefinitions="*,16,*">
+                                <StackPanel>
+                                    <TextBlock Text="Project ID" Classes="field-label" />
+                                    <TextBox Text="{Binding SelectedProfile.CurseForge.ProjectId}" PlaceholderText="Filled in automatically" />
+                                </StackPanel>
+                                <StackPanel Grid.Column="2">
+                                    <TextBlock Text="Pinned file ID" Classes="field-label" />
+                                    <TextBox Text="{Binding SelectedProfile.CurseForge.PinnedFileId}" PlaceholderText="Latest" />
+                                </StackPanel>
+                            </Grid>
+                            <CheckBox Content="Install the pinned file instead of the latest" IsChecked="{Binding SelectedProfile.CurseForge.InstallPinnedFile}" />
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+
+                <Border Classes="card" IsEnabled="{Binding SelectedProfile.CurseForge.Enabled}">
+                    <StackPanel>
+                        <TextBlock Text="Version filters" Classes="section-title" />
+                        <TextBlock Text="Which files count as an update." Classes="section-hint" />
+                        <Grid ColumnDefinitions="*,16,*">
+                            <StackPanel>
+                                <TextBlock Text="Release type" Classes="field-label" />
+                                <ComboBox ItemsSource="{Binding ReleaseTypes}" SelectedItem="{Binding SelectedProfile.CurseForge.PreferredReleaseType}" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="2">
+                                <TextBlock Text="Modloader" Classes="field-label" />
+                                <ComboBox ItemsSource="{Binding ModLoaders}" SelectedItem="{Binding SelectedProfile.CurseForge.ModLoader}" />
+                            </StackPanel>
+                        </Grid>
+                        <TextBlock Text="Minecraft version" Classes="field-label" />
+                        <TextBox Text="{Binding SelectedProfile.CurseForge.MinecraftVersion}" PlaceholderText="Any (filled in from the pack)" />
+                    </StackPanel>
+                </Border>
+
+                <Border Classes="card" IsEnabled="{Binding SelectedProfile.CurseForge.Enabled}">
+                    <StackPanel>
+                        <TextBlock Text="Update behavior" Classes="section-title" />
+                        <TextBlock Text="When and how updates are applied." Classes="section-hint" />
+                        <Grid ColumnDefinitions="*,16,*">
+                            <StackPanel>
+                                <TextBlock Text="Mode" Classes="field-label" />
+                                <ComboBox ItemsSource="{Binding UpdateModes}" SelectedItem="{Binding SelectedProfile.CurseForge.UpdateMode}" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="2">
+                                <TextBlock Text="Check every (hours)" Classes="field-label" />
+                                <NumericUpDown Value="{Binding SelectedProfile.CurseForge.CheckEveryHours}" Minimum="1" Maximum="168" FormatString="0" Margin="0,0,0,12" />
+                            </StackPanel>
+                        </Grid>
+                        <TextBlock Text="Strategy" Classes="field-label" />
+                        <ComboBox ItemsSource="{Binding UpdateStrategies}" SelectedItem="{Binding SelectedProfile.CurseForge.UpdateStrategy}" />
+                        <CheckBox Content="Back up before updating" IsChecked="{Binding SelectedProfile.CurseForge.BackupBeforeUpdate}" />
+                        <CheckBox Content="Restart the server after updating" IsChecked="{Binding SelectedProfile.CurseForge.RestartAfterUpdate}" />
+                        <CheckBox Content="Overwrite server.properties and admin files" IsChecked="{Binding SelectedProfile.CurseForge.OverwriteAdminFiles}" />
+                        <Button Content="Save Changes" Command="{Binding SaveProfileCommand}" HorizontalAlignment="Right" Margin="0,8,0,0" />
+                    </StackPanel>
+                </Border>
+
+                <Border Classes="card">
+                    <StackPanel>
+                        <TextBlock Text="Manual downloads" Classes="section-title" />
+                        <TextBlock Text="If a file can't be downloaded automatically, download it from CurseForge and put it here, then retry." Classes="section-hint" />
+                        <Grid Classes="input-row" ColumnDefinitions="*,Auto">
+                            <TextBox Text="{Binding ManualDownloadsDirectory, Mode=OneWay}" IsReadOnly="True" />
+                            <Button Grid.Column="1" Command="{Binding OpenManualDownloadsFolderCommand}" ToolTip.Tip="Open folder">
+                                <PathIcon Data="{StaticResource IconFolder}" />
+                            </Button>
+                        </Grid>
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </ScrollViewer>
+
+        <!-- Actions + preview -->
+        <Border Grid.Column="2" Classes="card" Margin="0" Padding="0">
+            <DockPanel>
+                <StackPanel DockPanel.Dock="Top" Margin="20,16,20,12">
+                    <Grid ColumnDefinitions="*,Auto">
+                        <StackPanel>
+                            <TextBlock Text="Update" Classes="section-title" />
+                            <TextBlock Text="{Binding LatestUpdateMessage}" Classes="muted" />
+                        </StackPanel>
+                        <Button Grid.Column="1" Content="Test API key" Command="{Binding TestCurseForgeCommand}" VerticalAlignment="Top" />
+                    </Grid>
+                    <WrapPanel Classes="toolbar" Margin="0,14,0,0">
+                        <Button Content="Check for Updates" Command="{Binding CheckForUpdatesCommand}" />
+                        <Button Content="Preview Changes" Command="{Binding PreviewUpdateCommand}" />
+                        <Button Content="Update Now" Classes="accent" Command="{Binding UpdateNowCommand}" />
+                    </WrapPanel>
+                </StackPanel>
+                <Panel>
+                    <DataGrid ItemsSource="{Binding UpdatePreview}" AutoGenerateColumns="False" IsReadOnly="True" BorderThickness="0,1,0,0" CornerRadius="0">
+                        <DataGrid.Columns>
+                            <DataGridTextColumn Header="Change" Binding="{Binding ChangeKind}" Width="110" />
+                            <DataGridTextColumn Header="Path" Binding="{Binding RelativePath}" Width="*" />
+                            <DataGridTextColumn Header="Current" Binding="{Binding ExistingLength, Converter={x:Static conv:BytesToSizeConverter.Instance}, Mode=OneWay}" Width="100" />
+                            <DataGridTextColumn Header="New" Binding="{Binding NewLength, Converter={x:Static conv:BytesToSizeConverter.Instance}, Mode=OneWay}" Width="100" />
+                        </DataGrid.Columns>
+                    </DataGrid>
+                    <TextBlock Text="Preview Changes lists every file an update would add, change, keep or remove — without touching the server."
+                               Classes="muted" HorizontalAlignment="Center" VerticalAlignment="Center" TextAlignment="Center" MaxWidth="360"
+                               IsVisible="{Binding !UpdatePreview.Count}" />
+                </Panel>
+            </DockPanel>
+        </Border>
+    </Grid>
+</UserControl>

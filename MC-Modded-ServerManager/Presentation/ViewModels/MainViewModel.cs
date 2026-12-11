@@ -2,13 +2,15 @@ using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.IO;
 using System.Text.RegularExpressions;
-using System.Windows;
+using Avalonia.Platform.Storage;
+using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using MC_Modded_ServerManager.Core.Enums;
 using MC_Modded_ServerManager.Core.Interfaces;
 using MC_Modded_ServerManager.Core.Models;
 using MC_Modded_ServerManager.Infrastructure.Storage;
+using MC_Modded_ServerManager.Presentation.Dialogs;
 using MC_Modded_ServerManager.Presentation.Views;
 using Microsoft.Extensions.Logging;
 
@@ -18,6 +20,7 @@ public sealed partial class MainViewModel : ObservableObject
 {
     private readonly IServerProfileRepository _profileRepository;
     private readonly ISettingsService _settingsService;
+    private readonly IStartupRegistrationService _startupRegistration;
     private readonly IServerProcessService _serverProcessService;
     private readonly IBackupService _backupService;
     private readonly ICurseForgeService _curseForgeService;
@@ -98,7 +101,45 @@ public sealed partial class MainViewModel : ObservableObject
     [ObservableProperty]
     private DateTimeOffset? nextRestart;
 
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(RemoveRestartWarningCommand))]
+    private RestartWarning? selectedRestartWarning;
+
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(RemoveAdminMessageTemplateCommand))]
+    private AdminMessageTemplate? selectedAdminMessageTemplate;
+
+    /// <summary>Editable views of the selected profile's lists; items are shared, adds/removes are mirrored.</summary>
+    public ObservableCollection<RestartWarning> RestartWarnings { get; } = new();
+    public ObservableCollection<AdminMessageTemplate> AdminMessageTemplates { get; } = new();
+
+    /// <summary>The selected profile's daily restart times as "04:00, 16:00".</summary>
+    public string DailyRestartTimesText
+    {
+        get => SelectedProfile is null ? string.Empty : string.Join(", ", SelectedProfile.RestartSchedule.DailyRestartTimes);
+        set
+        {
+            if (SelectedProfile is null)
+            {
+                return;
+            }
+
+            SelectedProfile.RestartSchedule.DailyRestartTimes = (value ?? string.Empty)
+                .Split([',', ';', ' '], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .ToList();
+            OnPropertyChanged();
+        }
+    }
+
     public ObservableCollection<ServerProfile> Profiles { get; } = new();
+
+    /// <summary>Sidebar rows mirroring <see cref="Profiles"/> with live status.</summary>
+    public ObservableCollection<ServerListItem> ServerItems { get; } = new();
+
+    [ObservableProperty]
+    private ServerListItem? selectedServerItem;
+
+    public string AppVersion { get; } = typeof(MainViewModel).Assembly.GetName().Version?.ToString(3) ?? "1.0.0";
     public ObservableCollection<ServerLogEntry> Logs { get; } = new();
     public ObservableCollection<ServerLogEntry> ActivityFeed { get; } = new();
     public ObservableCollection<BackupEntry> Backups { get; } = new();
@@ -120,9 +161,11 @@ public sealed partial class MainViewModel : ObservableObject
         IRestartSchedulerService restartSchedulerService,
         IAdminMessageService adminMessageService,
         ILogService logService,
+        IStartupRegistrationService startupRegistration,
         AppDataPaths paths,
         ILogger<MainViewModel> logger)
     {
+        _startupRegistration = startupRegistration;
         _profileRepository = profileRepository;
         _settingsService = settingsService;
         _serverProcessService = serverProcessService;
@@ -137,18 +180,46 @@ public sealed partial class MainViewModel : ObservableObject
 
         _logService.LogReceived += OnLogReceived;
         _serverProcessService.StateChanged += OnStateChanged;
+        Profiles.CollectionChanged += (_, _) => SyncServerItems();
+    }
+
+    private async Task ShowEulaNoticeOnceAsync()
+    {
+        if (Settings.EulaNoticeShown)
+        {
+            return;
+        }
+
+        await DialogService.InfoAsync(
+            "Minecraft EULA",
+            "Minecraft servers require acceptance of the Minecraft End User License Agreement (EULA).\n\n" +
+            "When this app installs or updates a server, it writes eula=true to eula.txt. " +
+            "By running servers with this app, you agree to the Minecraft EULA.",
+            "Read the Minecraft EULA",
+            "https://aka.ms/MinecraftEULA");
+
+        Settings.EulaNoticeShown = true;
+        await _settingsService.SaveAsync(Settings, CancellationToken.None);
     }
 
     public async Task LoadAsync()
     {
         Settings = await _settingsService.GetAsync(CancellationToken.None);
+        await ShowEulaNoticeOnceAsync();
         var profiles = await _profileRepository.GetAllAsync(CancellationToken.None);
         Profiles.Clear();
+        var needsMetadata = new List<ServerProfile>();
         foreach (var profile in profiles)
         {
             if (profile.CurseForge.Enabled && !string.IsNullOrWhiteSpace(profile.CurseForge.ModpackReference))
             {
-                await EnsureCurseForgeMetadataAsync(profile, CancellationToken.None);
+                if (profile.CurseForge.ProjectId.HasValue)
+                {
+                    // Stored metadata already belongs to this reference; don't treat it as changed on startup.
+                    _lastAutofilledCurseForgeReferences[profile.Id] = profile.CurseForge.ModpackReference.Trim();
+                }
+
+                needsMetadata.Add(profile);
             }
 
             if (MigrateProfilePaths(profile))
@@ -168,14 +239,101 @@ public sealed partial class MainViewModel : ObservableObject
 
         SelectedProfile = Profiles.FirstOrDefault();
         StatusMessage = "Loaded profiles.";
+        _startupRegistration.Apply(Settings.StartWithWindows);
+        _ = FillMissingCurseForgeMetadataAsync(needsMetadata);
+        _ = StartAutoStartProfilesAsync();
+    }
+
+    private async Task StartAutoStartProfilesAsync()
+    {
+        foreach (var profile in Profiles.Where(profile => profile.AutoStart).ToList())
+        {
+            var state = _serverProcessService.GetRuntimeState(profile);
+            if (state.Status is ServerStatus.Online or ServerStatus.Starting)
+            {
+                continue;
+            }
+
+            try
+            {
+                var result = await _serverProcessService.StartAsync(profile, CancellationToken.None);
+                if (!result.Success)
+                {
+                    _logger.LogWarning("Auto-start failed for {ServerName}: {Message}", profile.ServerName, result.Message);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Auto-start failed for {ServerName}", profile.ServerName);
+            }
+        }
+    }
+
+    private async Task FillMissingCurseForgeMetadataAsync(IReadOnlyList<ServerProfile> profiles)
+    {
+        // Sequential on purpose: each call cancels a pending autofill started before it.
+        foreach (var profile in profiles)
+        {
+            try
+            {
+                await EnsureCurseForgeMetadataAsync(profile, CancellationToken.None);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Background CurseForge metadata fill failed for {ServerName}", profile.ServerName);
+            }
+        }
+    }
+
+    partial void OnSelectedServerItemChanged(ServerListItem? value)
+    {
+        if (value is not null && !ReferenceEquals(value.Profile, SelectedProfile))
+        {
+            SelectedProfile = value.Profile;
+        }
+    }
+
+    private void SyncServerItems()
+    {
+        ServerItems.Clear();
+        foreach (var profile in Profiles)
+        {
+            ServerItems.Add(new ServerListItem(profile, _serverProcessService.GetRuntimeState(profile)));
+        }
+
+        SelectedServerItem = ServerItems.FirstOrDefault(item => ReferenceEquals(item.Profile, SelectedProfile));
+    }
+
+    private void RefreshServerItem(ServerProfile profile)
+    {
+        ServerItems.FirstOrDefault(item => ReferenceEquals(item.Profile, profile))
+            ?.Refresh(_serverProcessService.GetRuntimeState(profile));
     }
 
     partial void OnSelectedProfileChanged(ServerProfile? value)
     {
+        SelectedServerItem = ServerItems.FirstOrDefault(item => ReferenceEquals(item.Profile, value));
         Logs.Clear();
         ActivityFeed.Clear();
         Backups.Clear();
         UpdatePreview.Clear();
+        RestartWarnings.Clear();
+        AdminMessageTemplates.Clear();
+        OnPropertyChanged(nameof(DailyRestartTimesText));
+        AddRestartWarningCommand.NotifyCanExecuteChanged();
+        AddAdminMessageTemplateCommand.NotifyCanExecuteChanged();
+        if (value is not null)
+        {
+            foreach (var warning in value.RestartSchedule.Warnings)
+            {
+                RestartWarnings.Add(warning);
+            }
+
+            foreach (var template in value.AdminMessages.Templates)
+            {
+                AdminMessageTemplates.Add(template);
+            }
+        }
 
         if (value is null)
         {
@@ -197,17 +355,13 @@ public sealed partial class MainViewModel : ObservableObject
     private async Task NewProfileAsync()
     {
         var baseDirectory = GetDefaultServerBaseDirectory();
-        var dialog = new NewProfileDialogWindow(baseDirectory)
-        {
-            Owner = System.Windows.Application.Current?.MainWindow
-        };
-
-        if (dialog.ShowDialog() != true)
+        var profileName = await DialogService.ShowAsync<string>(new NewProfileDialogWindow(baseDirectory));
+        if (string.IsNullOrWhiteSpace(profileName))
         {
             return;
         }
 
-        var profile = CreateProfile(dialog.ProfileName);
+        var profile = CreateProfile(profileName);
         await _profileRepository.SaveAsync(profile, CancellationToken.None);
         Profiles.Add(profile);
         SelectedProfile = profile;
@@ -224,9 +378,67 @@ public sealed partial class MainViewModel : ObservableObject
         }
 
         await _profileRepository.SaveAsync(SelectedProfile, CancellationToken.None);
+        RefreshServerItem(SelectedProfile);
         await RefreshNextRestartAsync();
         StatusMessage = "Profile saved.";
     }
+
+    [RelayCommand(CanExecute = nameof(HasSelectedProfile))]
+    private void AddRestartWarning()
+    {
+        if (SelectedProfile is null)
+        {
+            return;
+        }
+
+        var warning = new RestartWarning { SecondsBeforeRestart = 60, MessageTemplate = "Server restart in 1 minute." };
+        SelectedProfile.RestartSchedule.Warnings.Add(warning);
+        RestartWarnings.Add(warning);
+        SelectedRestartWarning = warning;
+    }
+
+    [RelayCommand(CanExecute = nameof(CanRemoveRestartWarning))]
+    private void RemoveRestartWarning()
+    {
+        if (SelectedProfile is null || SelectedRestartWarning is null)
+        {
+            return;
+        }
+
+        SelectedProfile.RestartSchedule.Warnings.Remove(SelectedRestartWarning);
+        RestartWarnings.Remove(SelectedRestartWarning);
+        SelectedRestartWarning = null;
+    }
+
+    [RelayCommand(CanExecute = nameof(HasSelectedProfile))]
+    private void AddAdminMessageTemplate()
+    {
+        if (SelectedProfile is null)
+        {
+            return;
+        }
+
+        var template = new AdminMessageTemplate { Message = "Welcome to {serverName}!" };
+        SelectedProfile.AdminMessages.Templates.Add(template);
+        AdminMessageTemplates.Add(template);
+        SelectedAdminMessageTemplate = template;
+    }
+
+    [RelayCommand(CanExecute = nameof(CanRemoveAdminMessageTemplate))]
+    private void RemoveAdminMessageTemplate()
+    {
+        if (SelectedProfile is null || SelectedAdminMessageTemplate is null)
+        {
+            return;
+        }
+
+        SelectedProfile.AdminMessages.Templates.Remove(SelectedAdminMessageTemplate);
+        AdminMessageTemplates.Remove(SelectedAdminMessageTemplate);
+        SelectedAdminMessageTemplate = null;
+    }
+
+    private bool CanRemoveRestartWarning() => SelectedProfile is not null && SelectedRestartWarning is not null;
+    private bool CanRemoveAdminMessageTemplate() => SelectedProfile is not null && SelectedAdminMessageTemplate is not null;
 
     [RelayCommand(CanExecute = nameof(CanRunProfileCommand))]
     private async Task DeleteProfileAsync()
@@ -236,11 +448,11 @@ public sealed partial class MainViewModel : ObservableObject
             return;
         }
 
-        if (MessageBox.Show(
+        if (!await DialogService.ConfirmAsync(
+                "Delete profile",
                 $"Delete profile '{SelectedProfile.ServerName}'? Server files are not deleted.",
-                "Delete Profile",
-                MessageBoxButton.YesNo,
-                MessageBoxImage.Warning) != MessageBoxResult.Yes)
+                "Delete profile",
+                destructive: true))
         {
             return;
         }
@@ -270,7 +482,11 @@ public sealed partial class MainViewModel : ObservableObject
         }
 
         if (Settings.ConfirmBeforeDestructiveOperations &&
-            MessageBox.Show("Force kill the server process?", "Force Kill", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
+            !await DialogService.ConfirmAsync(
+                "Force kill",
+                "Force kill the server process? Unsaved world changes since the last save are lost.",
+                "Kill server",
+                destructive: true))
         {
             return;
         }
@@ -328,11 +544,11 @@ public sealed partial class MainViewModel : ObservableObject
             return;
         }
 
-        if (MessageBox.Show(
-                $"Restore backup '{Path.GetFileName(SelectedBackup.FilePath)}'? Existing files in the backup will be overwritten.",
-                "Restore Backup",
-                MessageBoxButton.YesNo,
-                MessageBoxImage.Warning) != MessageBoxResult.Yes)
+        if (!await DialogService.ConfirmAsync(
+                "Restore backup",
+                $"Restore backup '{Path.GetFileName(SelectedBackup.FilePath)}'? Files in the server folder that are also in the backup will be overwritten.",
+                "Restore backup",
+                destructive: true))
         {
             return;
         }
@@ -473,10 +689,10 @@ public sealed partial class MainViewModel : ObservableObject
         }
 
         if (Settings.ConfirmBeforeDestructiveOperations &&
-            MessageBox.Show("Update this server now? A staged update will be applied and protected files will be preserved.",
-                "Update Server",
-                MessageBoxButton.YesNo,
-                MessageBoxImage.Warning) != MessageBoxResult.Yes)
+            !await DialogService.ConfirmAsync(
+                "Update server",
+                "Update this server now? A staged update will be applied and protected files will be preserved.",
+                "Update now"))
         {
             return;
         }
@@ -519,13 +735,23 @@ public sealed partial class MainViewModel : ObservableObject
     private async Task SaveSettingsAsync()
     {
         await _settingsService.SaveAsync(Settings, CancellationToken.None);
+        _startupRegistration.Apply(Settings.StartWithWindows);
         StatusMessage = "Settings saved.";
     }
 
     [RelayCommand]
     private async Task SaveApiKeyAsync()
     {
-        await _settingsService.SetCurseForgeApiKeyAsync(CurseForgeApiKeyInput, CancellationToken.None);
+        try
+        {
+            await _settingsService.SetCurseForgeApiKeyAsync(CurseForgeApiKeyInput, CancellationToken.None);
+        }
+        catch (PlatformNotSupportedException ex)
+        {
+            StatusMessage = ex.Message;
+            return;
+        }
+
         CurseForgeApiKeyInput = string.Empty;
         StatusMessage = "CurseForge API key saved with Windows DPAPI protection.";
     }
@@ -601,7 +827,9 @@ public sealed partial class MainViewModel : ObservableObject
                 ? ExtractMinecraftVersion(latestServerPack.Value.GameVersions)
                 : string.Empty;
 
-            if (!string.IsNullOrWhiteSpace(minecraftVersion))
+            // Only overwrite a user-set version when the modpack reference itself changed.
+            if (!string.IsNullOrWhiteSpace(minecraftVersion) &&
+                (referenceChanged || string.IsNullOrWhiteSpace(profile.CurseForge.MinecraftVersion)))
             {
                 profile.CurseForge.MinecraftVersion = minecraftVersion;
             }
@@ -642,24 +870,29 @@ public sealed partial class MainViewModel : ObservableObject
         }
 
         Directory.CreateDirectory(SelectedProfile.ServerRootFolder);
-        Process.Start(new ProcessStartInfo
-        {
-            FileName = "explorer.exe",
-            Arguments = $"\"{SelectedProfile.ServerRootFolder}\"",
-            UseShellExecute = true
-        });
+        OpenFolder(SelectedProfile.ServerRootFolder);
     }
+
+    [RelayCommand]
+    private void ShowLogs() => SelectedTabIndex = 2;
 
     [RelayCommand]
     private void OpenManualDownloadsFolder()
     {
         Directory.CreateDirectory(ManualDownloadsDirectory);
-        Process.Start(new ProcessStartInfo
+        OpenFolder(ManualDownloadsDirectory);
+    }
+
+    /// <summary>Opens a folder in the platform's file manager (Explorer, Finder, ...).</summary>
+    private void OpenFolder(string path)
+    {
+        var launcher = DialogService.MainWindow?.Launcher;
+        if (launcher is null)
         {
-            FileName = "explorer.exe",
-            Arguments = $"\"{ManualDownloadsDirectory}\"",
-            UseShellExecute = true
-        });
+            return;
+        }
+
+        _ = launcher.LaunchDirectoryInfoAsync(new DirectoryInfo(path));
     }
 
     private async Task RunBusyAsync(string operation, Func<CancellationToken, Task<OperationResult>> action)
@@ -699,7 +932,7 @@ public sealed partial class MainViewModel : ObservableObject
 
     private void OnLogReceived(object? sender, ServerLogEntry entry)
     {
-        System.Windows.Application.Current.Dispatcher.Invoke(() =>
+        Dispatcher.UIThread.Post(() =>
         {
             if (SelectedProfile?.Id == entry.ServerId)
             {
@@ -710,11 +943,14 @@ public sealed partial class MainViewModel : ObservableObject
 
     private void OnStateChanged(object? sender, ServerRuntimeState state)
     {
-        System.Windows.Application.Current.Dispatcher.Invoke(() =>
+        Dispatcher.UIThread.Post(() =>
         {
+            ServerItems.FirstOrDefault(item => item.Profile.Id == state.ServerId)?.Refresh(state);
             if (SelectedProfile?.Id == state.ServerId)
             {
                 SelectedRuntimeState = state;
+                // The service mutates one state object, so the setter alone would not notify bindings.
+                OnPropertyChanged(nameof(SelectedRuntimeState));
                 StatusMessage = state.StatusMessage;
             }
         });
@@ -774,8 +1010,19 @@ public sealed partial class MainViewModel : ObservableObject
 
     private ServerProfile CreateProfile(string profileName)
     {
-        var cleanName = SanitizeProfileFolderName(profileName);
+        var baseName = SanitizeProfileFolderName(profileName);
+        var displayBaseName = string.IsNullOrWhiteSpace(profileName) ? baseName : profileName.Trim();
         var serverRootBase = GetDefaultServerBaseDirectory();
+
+        // Each profile needs its own server and backup folder; add " (2)", " (3)", ... when a name is taken.
+        var cleanName = baseName;
+        var displayName = displayBaseName;
+        for (var suffix = 2; IsProfileFolderInUse(Path.Combine(serverRootBase, cleanName), Path.Combine(_paths.Backups, cleanName)); suffix++)
+        {
+            cleanName = $"{baseName} ({suffix})";
+            displayName = $"{displayBaseName} ({suffix})";
+        }
+
         var serverRoot = Path.Combine(serverRootBase, cleanName);
         var backupDirectory = Path.Combine(_paths.Backups, cleanName);
         Directory.CreateDirectory(serverRoot);
@@ -783,7 +1030,7 @@ public sealed partial class MainViewModel : ObservableObject
 
         return new ServerProfile
         {
-            ServerName = string.IsNullOrWhiteSpace(profileName) ? cleanName : profileName.Trim(),
+            ServerName = displayName,
             ServerRootFolder = serverRoot,
             WorkingDirectory = serverRoot,
             JavaExecutablePath = string.IsNullOrWhiteSpace(Settings.DefaultJavaPath) ? "java" : Settings.DefaultJavaPath,
@@ -794,36 +1041,37 @@ public sealed partial class MainViewModel : ObservableObject
         };
     }
 
-    private string GetDefaultServerBaseDirectory()
+    private bool IsProfileFolderInUse(string serverRoot, string backupDirectory)
     {
-        var configured = Settings.DefaultServerDirectory;
-        if (string.IsNullOrWhiteSpace(configured))
+        return Profiles.Any(profile =>
+            PathsEqual(profile.ServerRootFolder, serverRoot) ||
+            PathsEqual(profile.Backup.BackupDirectory, backupDirectory));
+    }
+
+    private static bool PathsEqual(string? left, string? right)
+    {
+        if (string.IsNullOrWhiteSpace(left) || string.IsNullOrWhiteSpace(right))
         {
-            return _paths.Servers;
+            return false;
         }
 
         try
         {
-            var documents = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
-            var legacyDirectories = new[]
-            {
-                documents,
-                Path.Combine(documents, "MinecraftServers")
-            };
-
-            var fullPath = Path.GetFullPath(configured);
-            if (legacyDirectories.Any(candidate =>
-                    string.Equals(fullPath, Path.GetFullPath(candidate), StringComparison.OrdinalIgnoreCase)))
-            {
-                return _paths.Servers;
-            }
+            return string.Equals(
+                Path.GetFullPath(left).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                Path.GetFullPath(right).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                StringComparison.OrdinalIgnoreCase);
         }
         catch
         {
-            return _paths.Servers;
+            return false;
         }
+    }
 
-        return configured;
+    private string GetDefaultServerBaseDirectory()
+    {
+        var configured = Settings.DefaultServerDirectory;
+        return string.IsNullOrWhiteSpace(configured) ? _paths.Servers : configured;
     }
 
     private bool MigrateProfilePaths(ServerProfile profile)

@@ -30,6 +30,12 @@ public sealed class AdminMessageService : BackgroundService, IAdminMessageServic
             return OperationResult.Fail("Broadcast message is empty.");
         }
 
+        if (ContainsPlayerVariables(message))
+        {
+            // Best effort: keeps join/leave tracking accurate; on failure the last known counts are used.
+            await _serverProcessService.RefreshPlayersAsync(profile, cancellationToken);
+        }
+
         var rendered = RenderMessage(profile, message, null);
         return await _serverProcessService.SendCommandAsync(profile, $"say {rendered}", cancellationToken);
     }
@@ -71,10 +77,11 @@ public sealed class AdminMessageService : BackgroundService, IAdminMessageServic
     public string RenderMessage(ServerProfile profile, string template, DateTimeOffset? nextRestart)
     {
         var installed = profile.InstalledModpack?.Version ?? "unknown";
+        var state = _serverProcessService.GetRuntimeState(profile);
         return template
             .Replace("{serverName}", profile.ServerName, StringComparison.OrdinalIgnoreCase)
-            .Replace("{onlinePlayers}", "unknown", StringComparison.OrdinalIgnoreCase)
-            .Replace("{maxPlayers}", "unknown", StringComparison.OrdinalIgnoreCase)
+            .Replace("{onlinePlayers}", state.OnlinePlayers?.ToString() ?? "unknown", StringComparison.OrdinalIgnoreCase)
+            .Replace("{maxPlayers}", state.MaxPlayers?.ToString() ?? "unknown", StringComparison.OrdinalIgnoreCase)
             .Replace("{time}", DateTime.Now.ToShortTimeString(), StringComparison.OrdinalIgnoreCase)
             .Replace("{nextRestart}", nextRestart?.LocalDateTime.ToString("g") ?? "not scheduled", StringComparison.OrdinalIgnoreCase)
             .Replace("{modpackVersion}", installed, StringComparison.OrdinalIgnoreCase);
@@ -125,6 +132,10 @@ public sealed class AdminMessageService : BackgroundService, IAdminMessageServic
             await Task.Delay(TimeSpan.FromSeconds(30), stoppingToken);
         }
     }
+
+    private static bool ContainsPlayerVariables(string template)
+        => template.Contains("{onlinePlayers}", StringComparison.OrdinalIgnoreCase) ||
+           template.Contains("{maxPlayers}", StringComparison.OrdinalIgnoreCase);
 
     private static DateTimeOffset CalculateNextSend(ServerProfile profile)
     {

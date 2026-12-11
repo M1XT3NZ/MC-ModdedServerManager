@@ -1,0 +1,40 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:conv="using:MC_Modded_ServerManager.Presentation.Converters"
+             x:Class="MC_Modded_ServerManager.Presentation.Views.LogsView">
+    <DockPanel Margin="0,0,0,20">
+        <Grid DockPanel.Dock="Top" ColumnDefinitions="*,Auto" Classes="input-row" Margin="0,0,0,12">
+            <TextBox Text="{Binding LogFilter}" PlaceholderText="Filter by text, source or kind (e.g. error, stdout, Steve)" />
+            <Button Grid.Column="1" Command="{Binding RefreshLogsCommand}">
+                <StackPanel>
+                    <PathIcon Data="{StaticResource IconRestart}" />
+                    <TextBlock Text="Refresh" />
+                </StackPanel>
+            </Button>
+        </Grid>
+
+        <TextBlock DockPanel.Dock="Bottom" Text="Shows the last 1,000 lines for the selected server. Full logs are in the server's logs folder." Classes="muted" FontSize="12" Margin="0,8,0,0" />
+
+        <DataGrid ItemsSource="{Binding Logs}" AutoGenerateColumns="False" IsReadOnly="True" Background="#0B0E13">
+            <DataGrid.Columns>
+                <DataGridTextColumn Header="Time" Binding="{Binding Timestamp, StringFormat={}{0:HH:mm:ss}, Mode=OneWay}" Width="90" />
+                <DataGridTemplateColumn Header="Kind" Width="120">
+                    <DataGridTemplateColumn.CellTemplate>
+                        <DataTemplate>
+                            <TextBlock Text="{Binding Kind}" VerticalAlignment="Center" Margin="12,0" TextWrapping="NoWrap"
+                                       Foreground="{Binding Kind, Converter={x:Static conv:LogKindToBrushConverter.Instance}}" />
+                        </DataTemplate>
+                    </DataGridTemplateColumn.CellTemplate>
+                </DataGridTemplateColumn>
+                <DataGridTextColumn Header="Source" Binding="{Binding Source}" Width="90" />
+                <DataGridTemplateColumn Header="Message" Width="*">
+                    <DataGridTemplateColumn.CellTemplate>
+                        <DataTemplate>
+                            <TextBlock Text="{Binding Message}" Classes="mono" VerticalAlignment="Center" Margin="12,4" />
+                        </DataTemplate>
+                    </DataGridTemplateColumn.CellTemplate>
+                </DataGridTemplateColumn>
+            </DataGrid.Columns>
+        </DataGrid>
+    </DockPanel>
+</UserControl>

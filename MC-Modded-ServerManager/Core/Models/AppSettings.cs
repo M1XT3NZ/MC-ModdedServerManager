@@ -13,4 +13,6 @@ public sealed class AppSettings
     public bool MinimizeToTray { get; set; }
     public bool StartWithWindows { get; set; }
     public string ProtectedCurseForgeApiKey { get; set; } = string.Empty;
+    public bool EulaNoticeShown { get; set; }
+    public bool LegacyServerDirectoryMigrated { get; set; }
 }

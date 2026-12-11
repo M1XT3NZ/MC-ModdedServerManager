@@ -1,5 +1,4 @@
 using System.IO;
-using System.Windows;
 using MC_Modded_ServerManager.Application.Services;
 using MC_Modded_ServerManager.Core.Interfaces;
 using MC_Modded_ServerManager.Data.Repositories;
@@ -7,10 +6,12 @@ using MC_Modded_ServerManager.Infrastructure.Backups;
 using MC_Modded_ServerManager.Infrastructure.CurseForge;
 using MC_Modded_ServerManager.Infrastructure.Java;
 using MC_Modded_ServerManager.Infrastructure.Logging;
+using MC_Modded_ServerManager.Infrastructure.Minecraft;
 using MC_Modded_ServerManager.Infrastructure.ProcessManagement;
 using MC_Modded_ServerManager.Infrastructure.Rcon;
 using MC_Modded_ServerManager.Infrastructure.Scheduling;
 using MC_Modded_ServerManager.Infrastructure.Storage;
+using MC_Modded_ServerManager.Infrastructure.Windows;
 using MC_Modded_ServerManager.Presentation.ViewModels;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -18,15 +19,12 @@ using Serilog;
 
 namespace MC_Modded_ServerManager.App;
 
-public partial class App : System.Windows.Application
+/// <summary>Builds the generic host with logging and all application services.</summary>
+public static class AppHost
 {
-    private IHost? _host;
-
-    protected override async void OnStartup(StartupEventArgs e)
+    public static IHost Build(string[] args)
     {
-        base.OnStartup(e);
-
-        _host = Host.CreateDefaultBuilder(e.Args)
+        return Host.CreateDefaultBuilder(args)
             .UseSerilog((_, logger) =>
             {
                 var logDirectory = Path.Combine(
@@ -56,6 +54,11 @@ public partial class App : System.Windows.Application
                     client.Timeout = TimeSpan.FromMinutes(20);
                 });
 
+                services.AddHttpClient(ModLoaderInstallerService.HttpClientName, client =>
+                {
+                    client.Timeout = TimeSpan.FromMinutes(10);
+                });
+
                 services.AddSingleton<AppDataPaths>();
                 services.AddSingleton<LiteDbContext>();
                 services.AddSingleton<IServerProfileRepository, ServerProfileRepository>();
@@ -63,6 +66,8 @@ public partial class App : System.Windows.Application
                 services.AddSingleton<ILogService, LogService>();
                 services.AddSingleton<IRconService, RconService>();
                 services.AddSingleton<IJavaRuntimeService, JavaRuntimeService>();
+                services.AddSingleton<IModLoaderInstallerService, ModLoaderInstallerService>();
+                services.AddSingleton<IStartupRegistrationService, StartupRegistrationService>();
                 services.AddSingleton<IServerProcessService, ServerProcessService>();
                 services.AddSingleton<IBackupService, BackupService>();
                 services.AddSingleton<ICurseForgeService, CurseForgeService>();
@@ -77,22 +82,5 @@ public partial class App : System.Windows.Application
                 services.AddSingleton<MainWindow>();
             })
             .Build();
-
-        await _host.StartAsync();
-
-        MainWindow = _host.Services.GetRequiredService<MainWindow>();
-        MainWindow.Show();
-    }
-
-    protected override async void OnExit(ExitEventArgs e)
-    {
-        if (_host is not null)
-        {
-            await _host.StopAsync(TimeSpan.FromSeconds(10));
-            _host.Dispose();
-        }
-
-        Log.CloseAndFlush();
-        base.OnExit(e);
     }
 }

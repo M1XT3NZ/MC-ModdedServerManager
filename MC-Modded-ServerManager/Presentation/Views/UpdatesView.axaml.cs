@@ -1,5 +1,5 @@
-using System.Windows;
-using System.Windows.Controls;
+using Avalonia.Controls;
+using Avalonia.Interactivity;
 using MC_Modded_ServerManager.Presentation.ViewModels;
 
 namespace MC_Modded_ServerManager.Presentation.Views;
@@ -11,7 +11,7 @@ public partial class UpdatesView : UserControl
         InitializeComponent();
     }
 
-    private async void ModpackReferenceBox_LostFocus(object sender, RoutedEventArgs e)
+    private async void ModpackReferenceBox_LostFocus(object? sender, RoutedEventArgs e)
     {
         if (DataContext is MainViewModel viewModel)
         {

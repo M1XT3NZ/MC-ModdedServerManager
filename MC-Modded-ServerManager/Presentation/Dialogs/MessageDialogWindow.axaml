@@ -1,0 +1,20 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="MC_Modded_ServerManager.Presentation.Dialogs.MessageDialogWindow"
+        SizeToContent="WidthAndHeight"
+        CanResize="False"
+        ShowInTaskbar="False"
+        WindowStartupLocation="CenterOwner">
+    <Border Classes="panel" Padding="24,22">
+        <StackPanel Width="440">
+            <TextBlock x:Name="HeadingText" Classes="section-title" />
+            <TextBlock x:Name="MessageText" Classes="muted" Margin="0,4,0,8" LineHeight="20" />
+            <HyperlinkButton x:Name="Link" IsVisible="False" Padding="0" Margin="0,0,0,8" />
+
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8" Margin="0,16,0,0">
+                <Button x:Name="CancelButton" IsCancel="True" Click="CancelButton_Click" />
+                <Button x:Name="ConfirmButton" IsDefault="True" Click="ConfirmButton_Click" />
+            </StackPanel>
+        </StackPanel>
+    </Border>
+</Window>

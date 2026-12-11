@@ -20,7 +20,6 @@ public sealed class AppDataPaths
         JavaRuntimes = Path.Combine(Root, "java-runtimes");
         ManualDownloads = Path.Combine(Root, "manual-downloads");
 
-        MigrateLegacyAppData();
         Directory.CreateDirectory(Data);
         Directory.CreateDirectory(Logs);
         Directory.CreateDirectory(Temp);
@@ -59,36 +58,109 @@ public sealed class AppDataPaths
         return Path.GetFullPath(Path.Combine(Root, relative));
     }
 
-    private void MigrateLegacyAppData()
+    private string MigrationInProgressMarker => Path.Combine(Root, ".legacy-migration-in-progress");
+    private string MigrationCompleteMarker => Path.Combine(Root, ".legacy-migration-complete");
+
+    /// <summary>
+    /// Copies data from the old LocalAppData root. Resumable: files already present are skipped,
+    /// failures are collected per folder, and the database is copied first so an
+    /// interrupted run never leaves the app to create an empty one.
+    /// Call this off the UI thread before any service opens the database.
+    /// </summary>
+    public IReadOnlyList<string> MigrateLegacyAppData()
     {
-        if (File.Exists(DatabaseFile) ||
+        var failures = new List<string>();
+        if (File.Exists(MigrationCompleteMarker) ||
             !Directory.Exists(LegacyRoot) ||
             string.Equals(GetNormalizedRoot(LegacyRoot), GetNormalizedRoot(Root), StringComparison.OrdinalIgnoreCase))
         {
-            return;
+            return failures;
         }
 
-        CopyDirectoryContents(Path.Combine(LegacyRoot, "data"), Data);
-        CopyDirectoryContents(Path.Combine(LegacyRoot, "logs"), Logs);
-        CopyDirectoryContents(Path.Combine(LegacyRoot, "backups"), Backups);
-        CopyDirectoryContents(Path.Combine(LegacyRoot, "java-runtimes"), JavaRuntimes);
-        CopyDirectoryContents(Path.Combine(LegacyRoot, "manual-downloads"), ManualDownloads);
+        // A database without an in-progress marker means this install never needed (or already finished) migration.
+        if (File.Exists(DatabaseFile) && !File.Exists(MigrationInProgressMarker))
+        {
+            TryWriteMarker(MigrationCompleteMarker, failures);
+            return failures;
+        }
+
+        TryWriteMarker(MigrationInProgressMarker, failures);
+
+        // Logs are skipped: the new log file is already open, and old logs are not needed.
+        var folders = new (string Name, string Destination)[]
+        {
+            ("data", Data),
+            ("backups", Backups),
+            ("java-runtimes", JavaRuntimes),
+            ("manual-downloads", ManualDownloads)
+        };
+
+        foreach (var (name, destination) in folders)
+        {
+            CopyDirectoryContents(Path.Combine(LegacyRoot, name), destination, failures);
+        }
+
+        if (failures.Count == 0)
+        {
+            TryWriteMarker(MigrationCompleteMarker, failures);
+            try
+            {
+                File.Delete(MigrationInProgressMarker);
+            }
+            catch (Exception ex)
+            {
+                failures.Add($"{MigrationInProgressMarker}: {ex.Message}");
+            }
+        }
+
+        return failures;
     }
 
-    private static void CopyDirectoryContents(string source, string destination)
+    private static void CopyDirectoryContents(string source, string destination, List<string> failures)
     {
         if (!Directory.Exists(source))
         {
             return;
         }
 
-        Directory.CreateDirectory(destination);
-        foreach (var file in Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories))
+        try
         {
-            var relative = Path.GetRelativePath(source, file);
-            var target = Path.Combine(destination, relative);
-            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-            File.Copy(file, target, overwrite: true);
+            Directory.CreateDirectory(destination);
+            foreach (var file in Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories))
+            {
+                var relative = Path.GetRelativePath(source, file);
+                var target = Path.Combine(destination, relative);
+                try
+                {
+                    if (File.Exists(target))
+                    {
+                        continue;
+                    }
+
+                    Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                    File.Copy(file, target, overwrite: false);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    failures.Add($"{file}: {ex.Message}");
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            failures.Add($"{source}: {ex.Message}");
+        }
+    }
+
+    private static void TryWriteMarker(string path, List<string> failures)
+    {
+        try
+        {
+            File.WriteAllText(path, DateTimeOffset.UtcNow.ToString("O"));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            failures.Add($"{path}: {ex.Message}");
         }
     }
 

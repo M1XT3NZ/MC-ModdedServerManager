@@ -17,6 +17,7 @@ public sealed class ModpackUpdateService : IModpackUpdateService
     private readonly IBackupService _backupService;
     private readonly IServerProcessService _serverProcessService;
     private readonly IServerProfileRepository _profileRepository;
+    private readonly IModLoaderInstallerService _modLoaderInstaller;
     private readonly AppDataPaths _paths;
     private readonly ILogger<ModpackUpdateService> _logger;
 
@@ -26,6 +27,7 @@ public sealed class ModpackUpdateService : IModpackUpdateService
         IBackupService backupService,
         IServerProcessService serverProcessService,
         IServerProfileRepository profileRepository,
+        IModLoaderInstallerService modLoaderInstaller,
         AppDataPaths paths,
         ILogger<ModpackUpdateService> logger)
     {
@@ -34,6 +36,7 @@ public sealed class ModpackUpdateService : IModpackUpdateService
         _backupService = backupService;
         _serverProcessService = serverProcessService;
         _profileRepository = profileRepository;
+        _modLoaderInstaller = modLoaderInstaller;
         _paths = paths;
         _logger = logger;
     }
@@ -67,12 +70,8 @@ public sealed class ModpackUpdateService : IModpackUpdateService
             }
 
             var resolvedPinned = await _curseForgeService.ResolveServerPackFileAsync(apiKey, pinned.Value, cancellationToken);
-            if (!resolvedPinned.Success || resolvedPinned.Value is null)
-            {
-                return OperationResult<UpdateCheckResult>.Fail(resolvedPinned.Message);
-            }
-
-            latest = resolvedPinned.Value;
+            // Without a server pack, keep the client file; the update builds the server from its manifest.
+            latest = resolvedPinned.Success && resolvedPinned.Value is not null ? resolvedPinned.Value : pinned.Value;
         }
         else
         {
@@ -91,9 +90,7 @@ public sealed class ModpackUpdateService : IModpackUpdateService
         }
 
         var installed = profile.InstalledModpack;
-        var updateAvailable = installed is null ||
-                              installed.FileId != latest.FileId ||
-                              installed.FileDate < latest.FileDate;
+        var updateAvailable = installed is null || !IsSameVersion(installed, latest);
 
         return OperationResult<UpdateCheckResult>.Ok(new UpdateCheckResult
         {
@@ -103,6 +100,17 @@ public sealed class ModpackUpdateService : IModpackUpdateService
             UpdateAvailable = updateAvailable,
             Message = updateAvailable ? $"Update available: {latest.DisplayName}" : "Installed modpack is current."
         });
+    }
+
+    private static bool IsSameVersion(InstalledModpackVersion installed, CurseForgeModpackFile latest)
+    {
+        // Older installs stored the client file id; newer ones store the server pack id plus the client id.
+        var installedIds = new[] { (int?)installed.FileId, installed.ClientFileId }
+            .Where(id => id is > 0)
+            .ToHashSet();
+        var latestIds = new[] { (int?)latest.FileId, latest.ParentProjectFileId, latest.AlternateFileId }
+            .Where(id => id is > 0);
+        return latestIds.Any(installedIds.Contains);
     }
 
     public async Task<OperationResult<ModpackUpdateResult>> UpdateServerAsync(
@@ -186,12 +194,18 @@ public sealed class ModpackUpdateService : IModpackUpdateService
             if (!downloadFile.IsServerPack)
             {
                 var resolved = await _curseForgeService.ResolveServerPackFileAsync(apiKey, downloadFile, cancellationToken);
-                if (!resolved.Success || resolved.Value is null)
+                if (resolved.Success && resolved.Value is not null)
                 {
-                    return OperationResult<ModpackUpdateResult>.Fail(resolved.Message);
+                    downloadFile = resolved.Value;
                 }
-
-                downloadFile = resolved.Value;
+                else
+                {
+                    _logger.LogInformation(
+                        "No server pack for {ProjectId}/{FileId}; building the server from the client pack manifest. {Message}",
+                        downloadFile.ProjectId,
+                        downloadFile.FileId,
+                        resolved.Message);
+                }
             }
 
             progress?.Report(new OperationProgress { Operation = "Update", Detail = $"Downloading {downloadFile.DisplayName}", Percent = 15 });
@@ -204,14 +218,38 @@ public sealed class ModpackUpdateService : IModpackUpdateService
             progress?.Report(new OperationProgress { Operation = "Update", Detail = "Extracting modpack", Percent = 35 });
             await Task.Run(() => ZipFile.ExtractToDirectory(zip.Value, extracted), cancellationToken);
 
-            var manifest = await _curseForgeService.ReadManifestAsync(extracted, cancellationToken);
+            var contentRoot = FindContentRoot(extracted);
+            var manifest = await _curseForgeService.ReadManifestAsync(contentRoot, cancellationToken);
             var parsedManifest = manifest.Success && manifest.Value is not null ? manifest.Value : null;
-            CopyDirectory(extracted, stagingServer, cancellationToken);
-            EnsureEulaAccepted(stagingServer);
-            ConfigureStartupScriptIfPresent(profile, stagingServer);
-            if (parsedManifest is not null)
+            if (parsedManifest is not null && IsClientPack(contentRoot, parsedManifest))
             {
-                WriteInstallGuidanceIfNeeded(profile, parsedManifest, stagingServer);
+                await BuildServerFromManifestAsync(apiKey, parsedManifest, contentRoot, stagingServer, progress, cancellationToken);
+            }
+            else
+            {
+                CopyDirectory(contentRoot, stagingServer, cancellationToken);
+            }
+
+            EnsureEulaAccepted(stagingServer);
+            ModLoaderInstallResult? loaderInstall = null;
+            if (parsedManifest is not null && NeedsModLoaderInstall(stagingServer))
+            {
+                var install = await _modLoaderInstaller.InstallServerAsync(
+                    profile,
+                    parsedManifest.MinecraftVersion,
+                    parsedManifest.ModLoaderId,
+                    stagingServer,
+                    progress,
+                    cancellationToken);
+                if (install.Success && install.Value is not null)
+                {
+                    loaderInstall = install.Value;
+                }
+                else
+                {
+                    _logger.LogWarning("Automatic modloader install failed for {ServerName}: {Message}", profile.ServerName, install.Message);
+                    WriteInstallGuidance(parsedManifest, stagingServer, install.Message);
+                }
             }
 
             progress?.Report(new OperationProgress { Operation = "Update", Detail = "Comparing file changes", Percent = 65 });
@@ -228,11 +266,19 @@ public sealed class ModpackUpdateService : IModpackUpdateService
             rollbackFolder = CreateRollbackFolder(profile);
             progress?.Report(new OperationProgress { Operation = "Update", Detail = "Applying update", Percent = 75 });
             ApplyChanges(profile.ServerRootFolder, stagingServer, rollbackFolder, changes, profile, cancellationToken);
+            ConfigureStartupScriptIfPresent(profile, stagingServer);
+            if (loaderInstall?.ServerJar is not null)
+            {
+                ConfigureLoaderJar(profile, loaderInstall.ServerJar);
+            }
 
             var installed = new InstalledModpackVersion
             {
                 ProjectId = downloadFile.ProjectId,
                 FileId = downloadFile.FileId,
+                ClientFileId = selectedFile.FileId != downloadFile.FileId
+                    ? selectedFile.FileId
+                    : downloadFile.ParentProjectFileId,
                 Name = check.Value.Modpack?.Name ?? parsedManifest?.Name ?? downloadFile.DisplayName,
                 Version = parsedManifest?.Version ?? downloadFile.DisplayName,
                 FileDate = downloadFile.FileDate,
@@ -441,32 +487,56 @@ public sealed class ModpackUpdateService : IModpackUpdateService
         }
     }
 
-    private static void WriteInstallGuidanceIfNeeded(ServerProfile profile, CurseForgeManifest? manifest, string stagingServer)
+    private static bool NeedsModLoaderInstall(string stagingServer)
+        => FindStartupScript(stagingServer) is null &&
+           !Directory.EnumerateFiles(stagingServer, "*.jar", SearchOption.TopDirectoryOnly).Any();
+
+    private static void WriteInstallGuidance(CurseForgeManifest manifest, string stagingServer, string reason)
     {
-        if (manifest is null)
-        {
-            return;
-        }
-
-        if (FindStartupScript(stagingServer) is not null)
-        {
-            return;
-        }
-
-        var hasJar = Directory.EnumerateFiles(stagingServer, "*.jar", SearchOption.TopDirectoryOnly).Any();
-        if (hasJar)
-        {
-            return;
-        }
-
         var guidance = Path.Combine(stagingServer, "SERVER_INSTALL_REQUIRED.txt");
         File.WriteAllText(guidance,
-            "This CurseForge pack did not include a ready-to-run server jar.\n" +
+            "This CurseForge pack did not include a ready-to-run server, and the automatic modloader install failed.\n" +
+            $"Reason: {reason}\n\n" +
             $"Minecraft: {manifest.MinecraftVersion}\n" +
             $"Modloader: {manifest.ModLoaderId}\n\n" +
             "Install the matching Forge, NeoForge, Fabric, or Quilt server loader into this server folder, then set the profile jar or startup script path.\n" +
             "The manager preserved world and admin files during this update.\n");
     }
+
+    /// <summary>Points the profile at a freshly installed loader jar unless the user configured their own launch.</summary>
+    private static void ConfigureLoaderJar(ServerProfile profile, string relativeJar)
+    {
+        if (!File.Exists(Path.Combine(profile.ServerRootFolder, relativeJar)))
+        {
+            return;
+        }
+
+        var scriptWorks = profile.UseStartupScript &&
+                          !string.IsNullOrWhiteSpace(profile.StartupScriptPath) &&
+                          File.Exists(ResolveProfilePath(profile.ServerRootFolder, profile.StartupScriptPath));
+        if (scriptWorks)
+        {
+            return;
+        }
+
+        var configuredJar = string.IsNullOrWhiteSpace(profile.ServerJarPath)
+            ? null
+            : ResolveProfilePath(profile.ServerRootFolder, profile.ServerJarPath);
+        var userJar = configuredJar is not null && File.Exists(configuredJar) && !IsLoaderJarName(Path.GetFileName(configuredJar));
+        if (userJar)
+        {
+            return;
+        }
+
+        profile.UseStartupScript = false;
+        profile.ServerJarPath = relativeJar;
+    }
+
+    private static bool IsLoaderJarName(string fileName)
+        => fileName.StartsWith("forge-", StringComparison.OrdinalIgnoreCase) ||
+           fileName.StartsWith("neoforge-", StringComparison.OrdinalIgnoreCase) ||
+           fileName.Equals("fabric-server-launch.jar", StringComparison.OrdinalIgnoreCase) ||
+           fileName.Equals("quilt-server-launch.jar", StringComparison.OrdinalIgnoreCase);
 
     private static void ConfigureStartupScriptIfPresent(ServerProfile profile, string stagingServer)
     {
@@ -476,22 +546,143 @@ public sealed class ModpackUpdateService : IModpackUpdateService
             return;
         }
 
-        var relativeScript = Path.GetRelativePath(stagingServer, script);
-        var configuredScript = Path.GetFullPath(Path.Combine(profile.ServerRootFolder, profile.StartupScriptPath ?? string.Empty));
         var currentScriptExists = profile.UseStartupScript &&
                                   !string.IsNullOrWhiteSpace(profile.StartupScriptPath) &&
-                                  File.Exists(configuredScript);
+                                  File.Exists(ResolveProfilePath(profile.ServerRootFolder, profile.StartupScriptPath));
         if (currentScriptExists)
+        {
+            return;
+        }
+
+        // Respect a working jar launch and its JVM settings.
+        var jarLaunchConfigured = !profile.UseStartupScript &&
+                                  !string.IsNullOrWhiteSpace(profile.ServerJarPath) &&
+                                  File.Exists(ResolveProfilePath(profile.ServerRootFolder, profile.ServerJarPath));
+        if (jarLaunchConfigured)
+        {
+            return;
+        }
+
+        var relativeScript = Path.GetRelativePath(stagingServer, script);
+        if (!File.Exists(Path.Combine(profile.ServerRootFolder, relativeScript)))
         {
             return;
         }
 
         profile.UseStartupScript = true;
         profile.StartupScriptPath = relativeScript;
-        if (string.IsNullOrWhiteSpace(profile.WorkingDirectory))
+    }
+
+    private static string ResolveProfilePath(string root, string path)
+        => Path.IsPathRooted(path) ? Path.GetFullPath(path) : Path.GetFullPath(Path.Combine(root, path));
+
+    private static string FindContentRoot(string extracted)
+    {
+        var root = extracted;
+        while (!Directory.EnumerateFiles(root).Any())
         {
-            profile.WorkingDirectory = profile.ServerRootFolder;
+            var directories = Directory.GetDirectories(root);
+            if (directories.Length != 1)
+            {
+                break;
+            }
+
+            root = directories[0];
         }
+
+        return root;
+    }
+
+    private static bool IsClientPack(string contentRoot, CurseForgeManifest manifest)
+    {
+        // A client export has manifest.json plus overrides/, but no mods folder of its own.
+        return manifest.Files.Count > 0 &&
+               !Directory.Exists(Path.Combine(contentRoot, "mods"));
+    }
+
+    private async Task BuildServerFromManifestAsync(
+        string apiKey,
+        CurseForgeManifest manifest,
+        string contentRoot,
+        string stagingServer,
+        IProgress<OperationProgress>? progress,
+        CancellationToken cancellationToken)
+    {
+        Directory.CreateDirectory(stagingServer);
+        var modsFolder = Path.Combine(stagingServer, "mods");
+        Directory.CreateDirectory(modsFolder);
+        var skippedClientOnly = new List<string>();
+
+        for (var i = 0; i < manifest.Files.Count; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var manifestFile = manifest.Files[i];
+            var file = await _curseForgeService.GetFileAsync(apiKey, manifestFile.ProjectId, manifestFile.FileId, cancellationToken);
+            if (!file.Success || file.Value is null)
+            {
+                if (manifestFile.Required)
+                {
+                    throw new InvalidOperationException(file.Message);
+                }
+
+                continue;
+            }
+
+            if (IsClientOnly(file.Value))
+            {
+                skippedClientOnly.Add(string.IsNullOrWhiteSpace(file.Value.FileName) ? file.Value.DisplayName : file.Value.FileName);
+                continue;
+            }
+
+            if (!file.Value.IsAvailable)
+            {
+                throw new InvalidOperationException($"CurseForge file {manifestFile.ProjectId}/{manifestFile.FileId} is not available for download.");
+            }
+
+            var download = await _curseForgeService.DownloadFileAsync(apiKey, file.Value, modsFolder, progress, cancellationToken);
+            if (!download.Success)
+            {
+                throw new InvalidOperationException($"Failed to download manifest file {manifestFile.ProjectId}/{manifestFile.FileId}: {download.Message}");
+            }
+
+            progress?.Report(new OperationProgress
+            {
+                Operation = "Update",
+                Detail = $"Downloaded mod {i + 1} of {manifest.Files.Count}",
+                Percent = 35 + ((i + 1d) / Math.Max(1, manifest.Files.Count)) * 25
+            });
+        }
+
+        var overrides = Path.Combine(contentRoot, manifest.OverridesFolder);
+        if (Directory.Exists(overrides))
+        {
+            CopyDirectory(overrides, stagingServer, cancellationToken);
+        }
+
+        if (skippedClientOnly.Count > 0)
+        {
+            _logger.LogInformation(
+                "Skipped {Count} client-only mods while building the server: {Mods}",
+                skippedClientOnly.Count,
+                string.Join(", ", skippedClientOnly));
+            progress?.Report(new OperationProgress
+            {
+                Operation = "Update",
+                Detail = $"Skipped {skippedClientOnly.Count} client-only mods: {string.Join(", ", skippedClientOnly)}",
+                Percent = 60
+            });
+        }
+    }
+
+    /// <summary>
+    /// CurseForge tags files with "Client" and/or "Server" environments. Only a file tagged
+    /// Client without Server is treated as client-only; untagged files are kept.
+    /// </summary>
+    private static bool IsClientOnly(CurseForgeModpackFile file)
+    {
+        var client = file.GameVersions.Any(version => string.Equals(version, "Client", StringComparison.OrdinalIgnoreCase));
+        var server = file.GameVersions.Any(version => string.Equals(version, "Server", StringComparison.OrdinalIgnoreCase));
+        return client && !server;
     }
 
     private static void EnsureEulaAccepted(string stagingServer)

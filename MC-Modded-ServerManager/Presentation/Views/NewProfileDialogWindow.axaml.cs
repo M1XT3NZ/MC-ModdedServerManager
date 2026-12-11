@@ -1,12 +1,21 @@
 using System.IO;
-using System.Windows;
-using System.Windows.Controls;
+using Avalonia.Controls;
+using Avalonia.Interactivity;
+using MC_Modded_ServerManager.Presentation.Dialogs;
 
 namespace MC_Modded_ServerManager.Presentation.Views;
 
-public partial class NewProfileDialogWindow : Window
+/// <summary>Asks for a profile name. Closes with the trimmed name, or null when cancelled.</summary>
+public partial class NewProfileDialogWindow : Window, IDialogResult
 {
+    public object? Result { get; private set; }
+
     private readonly string _baseDirectory;
+
+    // Required by the Avalonia XAML loader and previewer.
+    public NewProfileDialogWindow() : this(string.Empty)
+    {
+    }
 
     public NewProfileDialogWindow(string baseDirectory)
     {
@@ -16,7 +25,7 @@ public partial class NewProfileDialogWindow : Window
             : baseDirectory;
 
         ProfileNameBox.Text = "New Server";
-        Loaded += (_, _) =>
+        Opened += (_, _) =>
         {
             ProfileNameBox.SelectAll();
             ProfileNameBox.Focus();
@@ -24,27 +33,37 @@ public partial class NewProfileDialogWindow : Window
         UpdatePreview();
     }
 
-    public string ProfileName => ProfileNameBox.Text.Trim();
+    public string ProfileName => (ProfileNameBox.Text ?? string.Empty).Trim();
 
     public string ServerRootFolder => Path.Combine(_baseDirectory, SanitizeFolderName(ProfileName));
 
-    private void ProfileNameBox_TextChanged(object sender, TextChangedEventArgs e) => UpdatePreview();
+    private void ProfileNameBox_TextChanged(object? sender, TextChangedEventArgs e)
+    {
+        ValidationText.IsVisible = false;
+        UpdatePreview();
+    }
 
-    private void CreateButton_Click(object sender, RoutedEventArgs e)
+    private void CreateButton_Click(object? sender, RoutedEventArgs e)
     {
         if (string.IsNullOrWhiteSpace(ProfileName))
         {
-            MessageBox.Show("Enter a profile name.", "New Profile", MessageBoxButton.OK, MessageBoxImage.Information);
+            ValidationText.IsVisible = true;
             ProfileNameBox.Focus();
             return;
         }
 
-        DialogResult = true;
+        Result = ProfileName;
+        Close(ProfileName);
     }
+
+    private void CancelButton_Click(object? sender, RoutedEventArgs e) => Close(null);
 
     private void UpdatePreview()
     {
-        FolderPreviewText.Text = ServerRootFolder;
+        if (FolderPreviewText is not null)
+        {
+            FolderPreviewText.Text = ServerRootFolder;
+        }
     }
 
     private static string SanitizeFolderName(string value)

@@ -12,4 +12,7 @@ public interface IServerProcessService
     Task<OperationResult> RestartAsync(ServerProfile profile, CancellationToken cancellationToken);
     Task<OperationResult> KillAsync(ServerProfile profile, CancellationToken cancellationToken);
     Task<OperationResult> SendCommandAsync(ServerProfile profile, string command, CancellationToken cancellationToken);
+
+    /// <summary>Asks the running server for its player list (RCON if enabled, otherwise stdin) and updates the runtime state.</summary>
+    Task<OperationResult> RefreshPlayersAsync(ServerProfile profile, CancellationToken cancellationToken);
 }

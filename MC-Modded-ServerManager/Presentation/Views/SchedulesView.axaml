@@ -1,0 +1,136 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="MC_Modded_ServerManager.Presentation.Views.SchedulesView">
+    <DockPanel>
+        <Border DockPanel.Dock="Bottom" BorderBrush="{StaticResource BorderBrush}" BorderThickness="0,1,0,0" Padding="0,12,0,16">
+            <Grid ColumnDefinitions="*,Auto">
+                <TextBlock Text="{Binding NextRestart, TargetNullValue=No restart scheduled., StringFormat=Next restart: {0:f}}" Classes="muted" VerticalAlignment="Center" />
+                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
+                    <Button Content="Recalculate" Command="{Binding RefreshNextRestartCommand}" />
+                    <Button Content="Save Changes" Classes="accent" Command="{Binding SaveProfileCommand}" />
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="0,0,12,0">
+            <StackPanel>
+                <Grid ColumnDefinitions="*,16,*">
+                    <!-- Restart schedule -->
+                    <Border Classes="card">
+                        <StackPanel>
+                            <Grid ColumnDefinitions="*,Auto">
+                                <StackPanel>
+                                    <TextBlock Text="Scheduled restarts" Classes="section-title" />
+                                    <TextBlock Text="Saves, stops and restarts the server at set times." Classes="section-hint" />
+                                </StackPanel>
+                                <ToggleSwitch Grid.Column="1" IsChecked="{Binding SelectedProfile.RestartSchedule.Enabled}" OnContent="On" OffContent="Off" VerticalAlignment="Top" />
+                            </Grid>
+                            <StackPanel IsEnabled="{Binding SelectedProfile.RestartSchedule.Enabled}">
+                                <TextBlock Text="Daily at" Classes="field-label" />
+                                <TextBox Text="{Binding DailyRestartTimesText}" PlaceholderText="04:00, 16:00" />
+                                <Grid ColumnDefinitions="Auto,*" Margin="0,0,0,4">
+                                    <CheckBox Content="Also every" IsChecked="{Binding SelectedProfile.RestartSchedule.RestartEveryXHoursEnabled}" Margin="0,0,8,0" VerticalAlignment="Center" />
+                                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
+                                        <NumericUpDown Value="{Binding SelectedProfile.RestartSchedule.RestartEveryHours}" Minimum="1" Maximum="168" FormatString="0" Width="120"
+                                                       IsEnabled="{Binding SelectedProfile.RestartSchedule.RestartEveryXHoursEnabled}" />
+                                        <TextBlock Text="hours" VerticalAlignment="Center" Classes="muted" />
+                                    </StackPanel>
+                                </Grid>
+                                <TextBlock Text="Before each restart" Classes="field-label" Margin="0,12,0,6" />
+                                <CheckBox Content="Skip when the server is offline" IsChecked="{Binding SelectedProfile.RestartSchedule.RestartOnlyIfOnline}" />
+                                <CheckBox Content="Create a backup" IsChecked="{Binding SelectedProfile.RestartSchedule.BackupBeforeRestart}" />
+                                <CheckBox Content="Check for and apply modpack updates" IsChecked="{Binding SelectedProfile.RestartSchedule.CheckForUpdatesBeforeRestart}" />
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Countdown warnings -->
+                    <Border Grid.Column="2" Classes="card">
+                        <DockPanel>
+                            <StackPanel DockPanel.Dock="Top">
+                                <TextBlock Text="Countdown warnings" Classes="section-title" />
+                                <TextBlock Text="Broadcast to players before a scheduled restart." Classes="section-hint" />
+                            </StackPanel>
+                            <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" Spacing="8" Margin="0,12,0,0">
+                                <Button Command="{Binding AddRestartWarningCommand}">
+                                    <StackPanel>
+                                        <PathIcon Data="{StaticResource IconAdd}" />
+                                        <TextBlock Text="Add" />
+                                    </StackPanel>
+                                </Button>
+                                <Button Content="Remove" Command="{Binding RemoveRestartWarningCommand}" />
+                            </StackPanel>
+                            <DataGrid ItemsSource="{Binding RestartWarnings}" SelectedItem="{Binding SelectedRestartWarning}" AutoGenerateColumns="False" Height="240">
+                                <DataGrid.Columns>
+                                    <DataGridTextColumn Header="Seconds before" Binding="{Binding SecondsBeforeRestart}" Width="130" />
+                                    <DataGridTextColumn Header="Message" Binding="{Binding MessageTemplate}" Width="*" />
+                                </DataGrid.Columns>
+                            </DataGrid>
+                        </DockPanel>
+                    </Border>
+                </Grid>
+
+                <!-- Admin messages -->
+                <Border Classes="card">
+                    <StackPanel>
+                        <Grid ColumnDefinitions="*,Auto">
+                            <StackPanel>
+                                <TextBlock Text="Admin messages" Classes="section-title" />
+                                <TextBlock Text="Random announcements while the server is online. Variables: {serverName} {onlinePlayers} {maxPlayers} {time} {nextRestart} {modpackVersion}" Classes="section-hint" />
+                            </StackPanel>
+                            <ToggleSwitch Grid.Column="1" IsChecked="{Binding SelectedProfile.AdminMessages.Enabled}" OnContent="On" OffContent="Off" VerticalAlignment="Top" />
+                        </Grid>
+
+                        <StackPanel IsEnabled="{Binding SelectedProfile.AdminMessages.Enabled}">
+                            <WrapPanel Margin="0,0,0,8">
+                                <CheckBox Content="Send random messages" IsChecked="{Binding SelectedProfile.AdminMessages.RandomMessagesEnabled}" />
+                                <CheckBox Content="Scheduled messages" IsChecked="{Binding SelectedProfile.AdminMessages.ScheduledMessagesEnabled}" />
+                                <CheckBox Content="Quiet hours" IsChecked="{Binding SelectedProfile.AdminMessages.QuietHoursEnabled}" />
+                            </WrapPanel>
+                            <Grid ColumnDefinitions="*,16,*,16,*,32,*,16,*">
+                                <StackPanel>
+                                    <TextBlock Text="Every at least (min)" Classes="field-label" />
+                                    <NumericUpDown Value="{Binding SelectedProfile.AdminMessages.RandomIntervalMinMinutes}" Minimum="1" Maximum="1440" FormatString="0" Margin="0,0,0,12" />
+                                </StackPanel>
+                                <StackPanel Grid.Column="2">
+                                    <TextBlock Text="At most (min)" Classes="field-label" />
+                                    <NumericUpDown Value="{Binding SelectedProfile.AdminMessages.RandomIntervalMaxMinutes}" Minimum="1" Maximum="1440" FormatString="0" Margin="0,0,0,12" />
+                                </StackPanel>
+                                <StackPanel Grid.Column="4">
+                                    <TextBlock Text="Repeat cooldown (min)" Classes="field-label" />
+                                    <NumericUpDown Value="{Binding SelectedProfile.AdminMessages.CooldownMinutes}" Minimum="1" Maximum="10080" FormatString="0" Margin="0,0,0,12" />
+                                </StackPanel>
+                                <StackPanel Grid.Column="6" IsEnabled="{Binding SelectedProfile.AdminMessages.QuietHoursEnabled}">
+                                    <TextBlock Text="Quiet from" Classes="field-label" />
+                                    <TextBox Text="{Binding SelectedProfile.AdminMessages.QuietHoursStart}" PlaceholderText="23:00" />
+                                </StackPanel>
+                                <StackPanel Grid.Column="8" IsEnabled="{Binding SelectedProfile.AdminMessages.QuietHoursEnabled}">
+                                    <TextBlock Text="Quiet until" Classes="field-label" />
+                                    <TextBox Text="{Binding SelectedProfile.AdminMessages.QuietHoursEnd}" PlaceholderText="08:00" />
+                                </StackPanel>
+                            </Grid>
+
+                            <DataGrid ItemsSource="{Binding AdminMessageTemplates}" SelectedItem="{Binding SelectedAdminMessageTemplate}" AutoGenerateColumns="False" Height="260">
+                                <DataGrid.Columns>
+                                    <DataGridCheckBoxColumn Header="On" Binding="{Binding Enabled}" Width="72" />
+                                    <DataGridTextColumn Header="Category" Binding="{Binding Category}" Width="130" />
+                                    <DataGridTextColumn Header="Message" Binding="{Binding Message}" Width="*" />
+                                    <DataGridTextColumn Header="Last sent" Binding="{Binding LastSentAt, StringFormat={}{0:g}, Mode=OneWay}" Width="150" IsReadOnly="True" />
+                                </DataGrid.Columns>
+                            </DataGrid>
+                            <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,12,0,0">
+                                <Button Command="{Binding AddAdminMessageTemplateCommand}">
+                                    <StackPanel>
+                                        <PathIcon Data="{StaticResource IconAdd}" />
+                                        <TextBlock Text="Add Message" />
+                                    </StackPanel>
+                                </Button>
+                                <Button Content="Remove" Command="{Binding RemoveAdminMessageTemplateCommand}" />
+                            </StackPanel>
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </ScrollViewer>
+    </DockPanel>
+</UserControl>

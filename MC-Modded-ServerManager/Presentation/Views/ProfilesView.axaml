@@ -1,0 +1,128 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="MC_Modded_ServerManager.Presentation.Views.ProfilesView">
+    <DockPanel>
+        <!-- Save bar stays visible while the form scrolls -->
+        <Border DockPanel.Dock="Bottom" BorderBrush="{StaticResource BorderBrush}" BorderThickness="0,1,0,0" Padding="0,12,0,16">
+            <Grid ColumnDefinitions="*,Auto">
+                <TextBlock Text="Changes apply to this server profile after saving." Classes="muted" VerticalAlignment="Center" />
+                <Button Grid.Column="1" Content="Save Changes" Classes="accent" Command="{Binding SaveProfileCommand}" />
+            </Grid>
+        </Border>
+
+        <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="0,0,12,0">
+            <StackPanel MaxWidth="980" HorizontalAlignment="Left">
+                <Border Classes="card">
+                    <StackPanel>
+                        <TextBlock Text="General" Classes="section-title" />
+                        <TextBlock Text="Name and folders for this server." Classes="section-hint" />
+                        <TextBlock Text="Server name" Classes="field-label" />
+                        <TextBox Text="{Binding SelectedProfile.ServerName}" />
+                        <Grid ColumnDefinitions="*,16,*">
+                            <StackPanel>
+                                <TextBlock Text="Server folder" Classes="field-label" />
+                                <TextBox Text="{Binding SelectedProfile.ServerRootFolder}" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="2">
+                                <TextBlock Text="Working directory (optional)" Classes="field-label" />
+                                <TextBox Text="{Binding SelectedProfile.WorkingDirectory}" PlaceholderText="Defaults to the script's folder or the server folder" />
+                            </StackPanel>
+                        </Grid>
+                    </StackPanel>
+                </Border>
+
+                <Border Classes="card">
+                    <StackPanel>
+                        <TextBlock Text="Launch" Classes="section-title" />
+                        <TextBlock Text="How the server process is started. Modpack updates fill these in automatically when they install a startup script or loader jar." Classes="section-hint" />
+                        <Grid ColumnDefinitions="2*,16,*,16,*">
+                            <StackPanel>
+                                <TextBlock Text="Java executable" Classes="field-label" />
+                                <TextBox Text="{Binding SelectedProfile.JavaExecutablePath}" PlaceholderText="java" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="2">
+                                <TextBlock Text="Min memory" Classes="field-label" />
+                                <TextBox Text="{Binding SelectedProfile.JavaMemoryMin}" PlaceholderText="4G" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="4">
+                                <TextBlock Text="Max memory" Classes="field-label" />
+                                <TextBox Text="{Binding SelectedProfile.JavaMemoryMax}" PlaceholderText="8G" />
+                            </StackPanel>
+                        </Grid>
+                        <CheckBox Content="Launch with a startup script instead of a server jar" IsChecked="{Binding SelectedProfile.UseStartupScript}" Margin="0,0,0,12" />
+                        <Grid ColumnDefinitions="*,16,*">
+                            <StackPanel>
+                                <TextBlock Text="Server jar" Classes="field-label" />
+                                <TextBox Text="{Binding SelectedProfile.ServerJarPath}" PlaceholderText="e.g. fabric-server-launch.jar" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="2">
+                                <TextBlock Text="Startup script" Classes="field-label" />
+                                <TextBox Text="{Binding SelectedProfile.StartupScriptPath}" PlaceholderText="e.g. run.bat or startserver.bat" />
+                            </StackPanel>
+                        </Grid>
+                        <Grid ColumnDefinitions="*,16,*">
+                            <StackPanel>
+                                <TextBlock Text="Additional JVM arguments" Classes="field-label" />
+                                <TextBox Classes="mono" Text="{Binding SelectedProfile.AdditionalJvmArguments}" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="2">
+                                <TextBlock Text="Additional server arguments" Classes="field-label" />
+                                <TextBox Classes="mono" Text="{Binding SelectedProfile.AdditionalServerArguments}" />
+                            </StackPanel>
+                        </Grid>
+                    </StackPanel>
+                </Border>
+
+                <Border Classes="card">
+                    <StackPanel>
+                        <TextBlock Text="Behavior" Classes="section-title" />
+                        <TextBlock Text="What happens on app start, crashes and stops." Classes="section-hint" />
+                        <WrapPanel>
+                            <CheckBox Content="Start when the manager opens" IsChecked="{Binding SelectedProfile.AutoStart}" />
+                            <CheckBox Content="Restart after a crash" IsChecked="{Binding SelectedProfile.AutoRestartOnCrash}" />
+                            <CheckBox Content="Force kill if stopping times out" IsChecked="{Binding SelectedProfile.ForceKillOnStopTimeout}" />
+                        </WrapPanel>
+                        <TextBlock Text="Stop timeout (seconds)" Classes="field-label" Margin="0,8,0,2" />
+                        <NumericUpDown Value="{Binding SelectedProfile.StopTimeoutSeconds}" Minimum="5" Maximum="600" Increment="5" FormatString="0" Width="160" HorizontalAlignment="Left" />
+                    </StackPanel>
+                </Border>
+
+                <Border Classes="card">
+                    <StackPanel>
+                        <Grid ColumnDefinitions="*,Auto">
+                            <StackPanel>
+                                <TextBlock Text="RCON" Classes="section-title" />
+                                <TextBlock Text="Remote console for commands and player counts. Must match enable-rcon, rcon.port and rcon.password in server.properties." Classes="section-hint" />
+                            </StackPanel>
+                            <ToggleSwitch Grid.Column="1" IsChecked="{Binding SelectedProfile.Rcon.Enabled}" OnContent="Enabled" OffContent="Disabled" VerticalAlignment="Top" />
+                        </Grid>
+                        <Grid ColumnDefinitions="2*,16,*,16,2*" IsEnabled="{Binding SelectedProfile.Rcon.Enabled}">
+                            <StackPanel>
+                                <TextBlock Text="Host" Classes="field-label" />
+                                <TextBox Text="{Binding SelectedProfile.Rcon.Host}" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="2">
+                                <TextBlock Text="Port" Classes="field-label" />
+                                <NumericUpDown Value="{Binding SelectedProfile.Rcon.Port}" Minimum="1" Maximum="65535" FormatString="0" ShowButtonSpinner="False" Margin="0,0,0,12" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="4">
+                                <TextBlock Text="Password" Classes="field-label" />
+                                <TextBox Text="{Binding SelectedProfile.Rcon.Password}" PasswordChar="•" RevealPassword="False" />
+                            </StackPanel>
+                        </Grid>
+                    </StackPanel>
+                </Border>
+
+                <Border Classes="card" BorderBrush="#4A2A2E">
+                    <Grid ColumnDefinitions="*,Auto">
+                        <StackPanel>
+                            <TextBlock Text="Delete this profile" Classes="section-title" />
+                            <TextBlock Text="Removes the profile from the manager. Server files and backups on disk are kept." Classes="muted" />
+                        </StackPanel>
+                        <Button Grid.Column="1" Content="Delete Profile" Classes="danger-outline" Command="{Binding DeleteProfileCommand}" VerticalAlignment="Center" />
+                    </Grid>
+                </Border>
+            </StackPanel>
+        </ScrollViewer>
+    </DockPanel>
+</UserControl>

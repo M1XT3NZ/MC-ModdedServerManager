@@ -4,6 +4,7 @@ using System.IO;
 using MC_Modded_ServerManager.Core.Enums;
 using MC_Modded_ServerManager.Core.Interfaces;
 using MC_Modded_ServerManager.Core.Models;
+using MC_Modded_ServerManager.Infrastructure.Minecraft;
 using Microsoft.Extensions.Logging;
 
 namespace MC_Modded_ServerManager.Infrastructure.ProcessManagement;
@@ -12,6 +13,7 @@ public sealed class ServerProcessService : IServerProcessService
 {
     private readonly ConcurrentDictionary<Guid, ManagedServerProcess> _processes = new();
     private readonly ConcurrentDictionary<Guid, ServerRuntimeState> _states = new();
+    private readonly ConcurrentDictionary<Guid, byte> _starting = new();
     private readonly ILogService _logService;
     private readonly IJavaRuntimeService _javaRuntimeService;
     private readonly IRconService _rconService;
@@ -45,6 +47,23 @@ public sealed class ServerProcessService : IServerProcessService
     public async Task<OperationResult> StartAsync(ServerProfile profile, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        if (!_starting.TryAdd(profile.Id, 0))
+        {
+            return OperationResult.Fail("Server is already starting.");
+        }
+
+        try
+        {
+            return await StartCoreAsync(profile, cancellationToken);
+        }
+        finally
+        {
+            _starting.TryRemove(profile.Id, out _);
+        }
+    }
+
+    private async Task<OperationResult> StartCoreAsync(ServerProfile profile, CancellationToken cancellationToken)
+    {
         if (_processes.TryGetValue(profile.Id, out var existing) && !existing.Process.HasExited)
         {
             return OperationResult.Fail("Server is already running.");
@@ -59,14 +78,25 @@ public sealed class ServerProcessService : IServerProcessService
         try
         {
             SetState(profile, ServerStatus.Starting, "Starting");
+            var useStartupScript = ShouldUseStartupScript(profile);
             var javaRuntime = await _javaRuntimeService.ResolveAsync(profile, cancellationToken);
-            if (!javaRuntime.Success || javaRuntime.Value is null)
+            var resolvedJava = javaRuntime.Success ? javaRuntime.Value : null;
+            if (resolvedJava is null)
             {
-                SetState(profile, ServerStatus.Offline, "Start failed");
-                return OperationResult.Fail(javaRuntime.Message);
+                if (!useStartupScript)
+                {
+                    SetState(profile, ServerStatus.Offline, "Start failed");
+                    return OperationResult.Fail(javaRuntime.Message);
+                }
+
+                _logger.LogWarning(
+                    "Java resolution failed for {ServerName}; launching startup script without Java environment overrides: {Message}",
+                    profile.ServerName,
+                    javaRuntime.Message);
+                AppendActivity(profile, $"Java runtime could not be resolved ({javaRuntime.Message}). Starting the script with its own Java detection.");
             }
 
-            var startInfo = CreateStartInfo(profile, javaRuntime.Value);
+            var startInfo = CreateStartInfo(profile, resolvedJava);
             var process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
             if (!process.Start())
             {
@@ -76,6 +106,7 @@ public sealed class ServerProcessService : IServerProcessService
 
             var managed = new ManagedServerProcess(process, profile);
             _processes[profile.Id] = managed;
+            ResetPlayers(profile, MinecraftOutputParser.ReadMaxPlayers(profile.ServerRootFolder));
 
             process.OutputDataReceived += (_, e) => AppendProcessOutput(profile, "stdout", e.Data);
             process.ErrorDataReceived += (_, e) => AppendProcessOutput(profile, "stderr", e.Data);
@@ -234,6 +265,129 @@ public sealed class ServerProcessService : IServerProcessService
         }
     }
 
+    public async Task<OperationResult> RefreshPlayersAsync(ServerProfile profile, CancellationToken cancellationToken)
+    {
+        if (!_processes.TryGetValue(profile.Id, out var managed) || managed.Process.HasExited)
+        {
+            return OperationResult.Fail("Server is not running.");
+        }
+
+        if (profile.Rcon.Enabled)
+        {
+            var rcon = await _rconService.SendCommandAsync(profile, "list", cancellationToken);
+            if (rcon.Success && rcon.Value is not null && ApplyPlayerList(profile, rcon.Value))
+            {
+                return OperationResult.Ok("Player list refreshed over RCON.");
+            }
+        }
+
+        // Fall back to stdin; the reply arrives on stdout and is picked up by AppendProcessOutput.
+        var pending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        managed.PendingPlayerList = pending;
+        try
+        {
+            await managed.Process.StandardInput.WriteLineAsync("list".AsMemory(), cancellationToken);
+            await managed.Process.StandardInput.FlushAsync(cancellationToken);
+            await pending.Task.WaitAsync(TimeSpan.FromSeconds(3), cancellationToken);
+            return OperationResult.Ok("Player list refreshed.");
+        }
+        catch (TimeoutException)
+        {
+            return OperationResult.Fail("The server did not answer the list command in time.");
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException)
+        {
+            return OperationResult.Fail($"Failed to request the player list: {ex.Message}", ex);
+        }
+        finally
+        {
+            if (ReferenceEquals(managed.PendingPlayerList, pending))
+            {
+                managed.PendingPlayerList = null;
+            }
+        }
+    }
+
+    private void TrackPlayers(ServerProfile profile, string line)
+    {
+        if (ApplyPlayerList(profile, line))
+        {
+            if (_processes.TryGetValue(profile.Id, out var managed))
+            {
+                managed.PendingPlayerList?.TrySetResult();
+            }
+
+            return;
+        }
+
+        var state = GetRuntimeState(profile);
+        if (MinecraftOutputParser.IsServerReady(line))
+        {
+            lock (state.Players)
+            {
+                state.Players.Clear();
+                state.OnlinePlayers = 0;
+            }
+        }
+        else if (MinecraftOutputParser.TryParseJoin(line, out var joined))
+        {
+            lock (state.Players)
+            {
+                if (!state.Players.Contains(joined, StringComparer.OrdinalIgnoreCase))
+                {
+                    state.Players.Add(joined);
+                }
+
+                state.OnlinePlayers = state.Players.Count;
+            }
+        }
+        else if (MinecraftOutputParser.TryParseLeave(line, out var left))
+        {
+            lock (state.Players)
+            {
+                state.Players.RemoveAll(name => string.Equals(name, left, StringComparison.OrdinalIgnoreCase));
+                state.OnlinePlayers = state.Players.Count;
+            }
+        }
+        else
+        {
+            return;
+        }
+
+        StateChanged?.Invoke(this, state);
+    }
+
+    private bool ApplyPlayerList(ServerProfile profile, string text)
+    {
+        if (!MinecraftOutputParser.TryParsePlayerList(text, out var online, out var max, out var names))
+        {
+            return false;
+        }
+
+        var state = GetRuntimeState(profile);
+        lock (state.Players)
+        {
+            state.OnlinePlayers = online;
+            state.MaxPlayers = max;
+            state.Players.Clear();
+            state.Players.AddRange(names);
+        }
+
+        StateChanged?.Invoke(this, state);
+        return true;
+    }
+
+    private void ResetPlayers(ServerProfile profile, int? maxPlayers)
+    {
+        var state = GetRuntimeState(profile);
+        lock (state.Players)
+        {
+            state.Players.Clear();
+            state.OnlinePlayers = null;
+            state.MaxPlayers = maxPlayers;
+        }
+    }
+
     private OperationResult ValidateProfile(ServerProfile profile)
     {
         if (string.IsNullOrWhiteSpace(profile.ServerRootFolder) || !Directory.Exists(profile.ServerRootFolder))
@@ -268,7 +422,7 @@ public sealed class ServerProcessService : IServerProcessService
         return OperationResult.Ok();
     }
 
-    private static ProcessStartInfo CreateStartInfo(ServerProfile profile, JavaRuntimeResolution javaRuntime)
+    private static ProcessStartInfo CreateStartInfo(ServerProfile profile, JavaRuntimeResolution? javaRuntime)
     {
         var useStartupScript = ShouldUseStartupScript(profile);
         var workingDirectory = ResolveWorkingDirectory(profile, useStartupScript);
@@ -312,6 +466,11 @@ public sealed class ServerProcessService : IServerProcessService
             return scriptStartInfo;
         }
 
+        if (javaRuntime is null)
+        {
+            throw new InvalidOperationException("A Java runtime is required to launch a server jar.");
+        }
+
         var jarPath = ResolvePath(profile.ServerJarPath, profile.ServerRootFolder);
         var args = new List<string>
         {
@@ -319,9 +478,13 @@ public sealed class ServerProcessService : IServerProcessService
             $"-Xmx{profile.JavaMemoryMax}"
         };
 
-        if (!string.IsNullOrWhiteSpace(profile.AdditionalJvmArguments))
+        // Older profiles defaulted "nogui" into the JVM arguments, where Java reads it as the main class.
+        // It is a server argument, so move it after the jar.
+        var jvmTokens = profile.AdditionalJvmArguments.Split(' ', StringSplitOptions.RemoveEmptyEntries).ToList();
+        var noGuiMisplaced = jvmTokens.RemoveAll(token => token.Equals("nogui", StringComparison.OrdinalIgnoreCase)) > 0;
+        if (jvmTokens.Count > 0)
         {
-            args.Add(profile.AdditionalJvmArguments);
+            args.Add(string.Join(' ', jvmTokens));
         }
 
         args.Add("-jar");
@@ -330,6 +493,11 @@ public sealed class ServerProcessService : IServerProcessService
         if (!string.IsNullOrWhiteSpace(profile.AdditionalServerArguments))
         {
             args.Add(profile.AdditionalServerArguments);
+        }
+
+        if (noGuiMisplaced && !profile.AdditionalServerArguments.Contains("nogui", StringComparison.OrdinalIgnoreCase))
+        {
+            args.Add("nogui");
         }
 
         var javaStartInfo = new ProcessStartInfo
@@ -389,6 +557,15 @@ public sealed class ServerProcessService : IServerProcessService
             state.StartedAt = startedAt;
         }
 
+        if (lastStoppedAt.HasValue || lastCrashAt.HasValue)
+        {
+            lock (state.Players)
+            {
+                state.Players.Clear();
+                state.OnlinePlayers = null;
+            }
+        }
+
         if (lastStoppedAt.HasValue)
         {
             state.LastStoppedAt = lastStoppedAt;
@@ -446,13 +623,19 @@ public sealed class ServerProcessService : IServerProcessService
             ServerId = profile.Id,
             ServerName = profile.ServerName,
             Source = source,
-            Kind = LogEntryKind.Activity,
             Message = message
         });
+
+        TrackPlayers(profile, message);
     }
 
     private static string ResolveWorkingDirectory(ServerProfile profile, bool useStartupScript)
     {
+        if (!string.IsNullOrWhiteSpace(profile.WorkingDirectory))
+        {
+            return ResolvePath(profile.WorkingDirectory, profile.ServerRootFolder);
+        }
+
         if (useStartupScript)
         {
             var scriptPath = ResolveStartupScriptPath(profile);
@@ -463,9 +646,7 @@ public sealed class ServerProcessService : IServerProcessService
             }
         }
 
-        return string.IsNullOrWhiteSpace(profile.WorkingDirectory)
-            ? profile.ServerRootFolder
-            : ResolvePath(profile.WorkingDirectory, profile.ServerRootFolder);
+        return profile.ServerRootFolder;
     }
 
     private static string ResolvePath(string path, string root)
@@ -506,8 +687,13 @@ public sealed class ServerProcessService : IServerProcessService
         return string.IsNullOrWhiteSpace(path) ? null : path;
     }
 
-    private static void ApplyJavaEnvironment(ProcessStartInfo startInfo, JavaRuntimeResolution javaRuntime)
+    private static void ApplyJavaEnvironment(ProcessStartInfo startInfo, JavaRuntimeResolution? javaRuntime)
     {
+        if (javaRuntime is null)
+        {
+            return;
+        }
+
         startInfo.Environment["ATM10_JAVA"] = javaRuntime.ExecutablePath;
 
         if (string.IsNullOrWhiteSpace(javaRuntime.JavaHome))
@@ -538,5 +724,6 @@ public sealed class ServerProcessService : IServerProcessService
         public Process Process { get; }
         public ServerProfile Profile { get; }
         public bool ExpectedStop { get; set; }
+        public TaskCompletionSource? PendingPlayerList { get; set; }
     }
 }

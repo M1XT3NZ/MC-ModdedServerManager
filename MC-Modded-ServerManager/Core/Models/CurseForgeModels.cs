@@ -83,6 +83,7 @@ public sealed class InstalledModpackVersion
 {
     public int ProjectId { get; set; }
     public int FileId { get; set; }
+    public int? ClientFileId { get; set; }
     public string Name { get; set; } = string.Empty;
     public string Version { get; set; } = string.Empty;
     public DateTimeOffset InstalledAt { get; set; } = DateTimeOffset.UtcNow;

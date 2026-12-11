@@ -208,7 +208,7 @@ public sealed partial class CurseForgeService : ICurseForgeService
             if (mod.Data.MainFileId > 0)
             {
                 var mainFile = await GetFileAsync(apiKey.Value, projectId, mod.Data.MainFileId, cancellationToken);
-                if (mainFile.Success && mainFile.Value is not null)
+                if (mainFile.Success && mainFile.Value is not null && MatchesProfileFilters(mainFile.Value, settings))
                 {
                     var resolvedMain = await ResolveServerPackFileAsync(apiKey.Value, mainFile.Value, cancellationToken);
                     if (resolvedMain.Success && resolvedMain.Value is not null)
@@ -230,9 +230,27 @@ public sealed partial class CurseForgeService : ICurseForgeService
             }
 
             var fallback = SelectLatestServerPackFile(fallbackFiles.Value, settings);
-            return fallback is null
-                ? OperationResult<CurseForgeModpackFile>.Fail("No compatible CurseForge file with a server pack download was found.")
-                : OperationResult<CurseForgeModpackFile>.Ok(fallback);
+            if (fallback is not null)
+            {
+                return OperationResult<CurseForgeModpackFile>.Ok(fallback);
+            }
+
+            // Server pack files often carry no game version tags, so resolve from the newest compatible client file instead.
+            var latestClient = FilterCompatibleFiles(fallbackFiles.Value, settings)
+                .FirstOrDefault(file => !IsServerPackFileCandidate(file));
+            if (latestClient is not null)
+            {
+                var resolvedClient = await ResolveServerPackFileAsync(apiKey.Value, latestClient, cancellationToken);
+                if (resolvedClient.Success && resolvedClient.Value is not null)
+                {
+                    return resolvedClient;
+                }
+
+                // No server pack exists; return the client file so the update can build the server from its manifest.
+                return OperationResult<CurseForgeModpackFile>.Ok(latestClient);
+            }
+
+            return OperationResult<CurseForgeModpackFile>.Fail("No compatible CurseForge file was found for this profile's filters.");
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -269,7 +287,14 @@ public sealed partial class CurseForgeService : ICurseForgeService
 
         try
         {
-            return await ResolveServerPackFileCoreAsync(apiKey, file, cancellationToken);
+            var resolved = await ResolveServerPackFileCoreAsync(apiKey, file, cancellationToken);
+            if (resolved.Success && resolved.Value is not null && resolved.Value.FileId != file.FileId)
+            {
+                // Remember which client file this server pack belongs to so update checks can match either id.
+                resolved.Value.ParentProjectFileId ??= file.FileId;
+            }
+
+            return resolved;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -609,7 +634,6 @@ public sealed partial class CurseForgeService : ICurseForgeService
             .FirstOrDefault(candidate =>
                 candidate.ParentProjectFileId == file.FileId ||
                 candidate.AlternateFileId == file.FileId ||
-                candidate.ServerPackFileId == file.FileId ||
                 (file.AlternateFileId.HasValue && candidate.FileId == file.AlternateFileId.Value) ||
                 (file.ServerPackFileId.HasValue && candidate.FileId == file.ServerPackFileId.Value));
 
@@ -644,10 +668,40 @@ public sealed partial class CurseForgeService : ICurseForgeService
             return false;
         }
 
+        var token = NormalizeVersionToken(versionToken);
+        if (!token.Any(char.IsDigit))
+        {
+            return false;
+        }
+
         var candidates = new[] { file.FileName, file.DisplayName };
-        return candidates.Any(value =>
-            !string.IsNullOrWhiteSpace(value) &&
-            value.Contains(versionToken, StringComparison.OrdinalIgnoreCase));
+        return candidates
+            .Where(value => !string.IsNullOrWhiteSpace(value))
+            .SelectMany(value => SplitNameTokens(Path.GetFileNameWithoutExtension(value)))
+            .Any(candidate => string.Equals(NormalizeVersionToken(candidate), token, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static IEnumerable<string> SplitNameTokens(string value)
+        => value.Split(new[] { '-', '_', ' ', '+', '(', ')', '[', ']' }, StringSplitOptions.RemoveEmptyEntries);
+
+    private static string NormalizeVersionToken(string value)
+    {
+        var trimmed = value.Trim();
+        return trimmed.Length > 1 && (trimmed[0] == 'v' || trimmed[0] == 'V') && char.IsDigit(trimmed[1])
+            ? trimmed[1..]
+            : trimmed;
+    }
+
+    private static bool MatchesProfileFilters(CurseForgeModpackFile file, CurseForgeModpackSettings settings)
+    {
+        var filterSettings = new CurseForgeModpackSettings
+        {
+            PreferredReleaseType = settings.PreferredReleaseType,
+            MinecraftVersion = settings.MinecraftVersion,
+            ModLoader = ModLoaderType.Unknown
+        };
+
+        return FilterCompatibleFiles(new[] { file }, filterSettings).Count > 0;
     }
 
     private static bool IsServerPackFileCandidate(CurseForgeModpackFile file)

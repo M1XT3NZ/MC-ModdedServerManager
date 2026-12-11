@@ -1,10 +1,10 @@
-using System.Windows.Controls;
+using Avalonia.Controls;
 
 namespace MC_Modded_ServerManager.Presentation.Views;
 
-public partial class LogsView : UserControl
+public partial class SchedulesView : UserControl
 {
-    public LogsView()
+    public SchedulesView()
     {
         InitializeComponent();
     }

@@ -1,0 +1,167 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:views="using:MC_Modded_ServerManager.Presentation.Views"
+        xmlns:conv="using:MC_Modded_ServerManager.Presentation.Converters"
+        x:Class="MC_Modded_ServerManager.App.MainWindow"
+        Title="Modded Minecraft Server Manager"
+        Width="1320"
+        Height="860"
+        MinWidth="1100"
+        MinHeight="700"
+        WindowStartupLocation="CenterScreen">
+    <Grid ColumnDefinitions="252,*">
+
+        <!-- ================= Sidebar ================= -->
+        <Border Grid.Column="0" Background="{StaticResource SidebarBrush}" BorderBrush="{StaticResource BorderBrush}" BorderThickness="0,0,1,0">
+            <DockPanel Margin="12,16,12,12">
+                <!-- Brand -->
+                <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Spacing="10" Margin="6,0,0,20">
+                    <Image Source="avares://MC-Modded-ServerManager/Assets/app-icon.png" Width="32" Height="32" />
+                    <StackPanel VerticalAlignment="Center">
+                        <TextBlock Text="Server Manager" FontSize="15" FontWeight="SemiBold" />
+                        <TextBlock Text="Modded Minecraft" Classes="caption" FontWeight="Normal" LetterSpacing="0" FontSize="12" />
+                    </StackPanel>
+                </StackPanel>
+
+                <!-- Navigation -->
+                <ListBox DockPanel.Dock="Top" Classes="nav" SelectedIndex="{Binding SelectedTabIndex}" Margin="0,0,0,20">
+                    <ListBoxItem>
+                        <StackPanel Orientation="Horizontal" Spacing="12">
+                            <PathIcon Data="{StaticResource IconDashboard}" />
+                            <TextBlock Text="Dashboard" />
+                        </StackPanel>
+                    </ListBoxItem>
+                    <ListBoxItem>
+                        <StackPanel Orientation="Horizontal" Spacing="12">
+                            <PathIcon Data="{StaticResource IconServer}" />
+                            <TextBlock Text="Server Settings" />
+                        </StackPanel>
+                    </ListBoxItem>
+                    <ListBoxItem>
+                        <StackPanel Orientation="Horizontal" Spacing="12">
+                            <PathIcon Data="{StaticResource IconLogs}" />
+                            <TextBlock Text="Logs" />
+                        </StackPanel>
+                    </ListBoxItem>
+                    <ListBoxItem>
+                        <StackPanel Orientation="Horizontal" Spacing="12">
+                            <PathIcon Data="{StaticResource IconBackups}" />
+                            <TextBlock Text="Backups" />
+                        </StackPanel>
+                    </ListBoxItem>
+                    <ListBoxItem>
+                        <StackPanel Orientation="Horizontal" Spacing="12">
+                            <PathIcon Data="{StaticResource IconUpdates}" />
+                            <TextBlock Text="Modpack Updates" />
+                        </StackPanel>
+                    </ListBoxItem>
+                    <ListBoxItem>
+                        <StackPanel Orientation="Horizontal" Spacing="12">
+                            <PathIcon Data="{StaticResource IconSchedules}" />
+                            <TextBlock Text="Schedules &amp; Messages" />
+                        </StackPanel>
+                    </ListBoxItem>
+                    <ListBoxItem>
+                        <StackPanel Orientation="Horizontal" Spacing="12">
+                            <PathIcon Data="{StaticResource IconSettings}" />
+                            <TextBlock Text="App Settings" />
+                        </StackPanel>
+                    </ListBoxItem>
+                </ListBox>
+
+                <TextBlock DockPanel.Dock="Bottom" Text="{Binding AppVersion, StringFormat=Version {0}}" Classes="caption" FontWeight="Normal" LetterSpacing="0" Margin="6,8,0,0" />
+
+                <!-- Servers -->
+                <Grid DockPanel.Dock="Top" ColumnDefinitions="*,Auto" Margin="6,0,0,6">
+                    <TextBlock Text="SERVERS" Classes="caption" VerticalAlignment="Center" />
+                    <Button Grid.Column="1" Classes="icon" Command="{Binding NewProfileCommand}" ToolTip.Tip="New server profile">
+                        <PathIcon Data="{StaticResource IconAdd}" />
+                    </Button>
+                </Grid>
+                <ListBox Classes="servers" ItemsSource="{Binding ServerItems}" SelectedItem="{Binding SelectedServerItem}">
+                    <ListBox.ItemTemplate>
+                        <DataTemplate>
+                            <Grid ColumnDefinitions="Auto,*">
+                                <Ellipse Classes="dot" Fill="{Binding Status, Converter={x:Static conv:StatusToBrushConverter.Instance}}" Margin="0,0,10,0" />
+                                <StackPanel Grid.Column="1">
+                                    <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
+                                    <TextBlock Text="{Binding Detail}" Classes="muted" FontSize="12" />
+                                </StackPanel>
+                            </Grid>
+                        </DataTemplate>
+                    </ListBox.ItemTemplate>
+                </ListBox>
+            </DockPanel>
+        </Border>
+
+        <!-- ================= Main area ================= -->
+        <DockPanel Grid.Column="1">
+            <!-- Status bar -->
+            <Border DockPanel.Dock="Bottom" Background="{StaticResource SidebarBrush}" BorderBrush="{StaticResource BorderBrush}" BorderThickness="0,1,0,0" Height="30">
+                <Grid ColumnDefinitions="*,Auto,220" Margin="20,0">
+                    <TextBlock Text="{Binding StatusMessage}" Classes="muted" FontSize="12" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
+                    <TextBlock Grid.Column="1" Text="{Binding CurrentOperationText}" Classes="muted" FontSize="12" VerticalAlignment="Center" Margin="0,0,12,0" IsVisible="{Binding IsBusy}" />
+                    <ProgressBar Grid.Column="2" Height="6" MinHeight="6" Minimum="0" Maximum="100" Value="{Binding CurrentProgressPercent}" IsVisible="{Binding IsBusy}" VerticalAlignment="Center" />
+                </Grid>
+            </Border>
+
+            <!-- Header: selected server + lifecycle actions, shared by every page -->
+            <Border DockPanel.Dock="Top" BorderBrush="{StaticResource BorderBrush}" BorderThickness="0,0,0,1" Padding="28,20,28,18">
+                <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Spacing="6">
+                        <TextBlock Classes="page-title" Text="{Binding SelectedProfile.ServerName, TargetNullValue=No server selected}" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
+                        <StackPanel Orientation="Horizontal" Spacing="10">
+                            <Border Classes="pill">
+                                <StackPanel Orientation="Horizontal" Spacing="6">
+                                    <Ellipse Classes="dot" Fill="{Binding SelectedRuntimeState.Status, Converter={x:Static conv:StatusToBrushConverter.Instance}}" />
+                                    <TextBlock Text="{Binding SelectedRuntimeState.Status, TargetNullValue=Offline}" FontSize="12" FontWeight="SemiBold" />
+                                </StackPanel>
+                            </Border>
+                            <TextBlock Text="{Binding SelectedRuntimeState.StatusMessage}" Classes="muted" FontSize="12" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </StackPanel>
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                        <Button Classes="accent" Command="{Binding StartCommand}">
+                            <StackPanel>
+                                <PathIcon Data="{StaticResource IconPlay}" />
+                                <TextBlock Text="Start" />
+                            </StackPanel>
+                        </Button>
+                        <Button Command="{Binding StopCommand}">
+                            <StackPanel>
+                                <PathIcon Data="{StaticResource IconStop}" />
+                                <TextBlock Text="Stop" />
+                            </StackPanel>
+                        </Button>
+                        <Button Command="{Binding RestartCommand}">
+                            <StackPanel>
+                                <PathIcon Data="{StaticResource IconRestart}" />
+                                <TextBlock Text="Restart" />
+                            </StackPanel>
+                        </Button>
+                        <Button Classes="danger-outline" Command="{Binding KillCommand}" ToolTip.Tip="Force kill the server process">
+                            <StackPanel>
+                                <PathIcon Data="{StaticResource IconKill}" />
+                                <TextBlock Text="Kill" />
+                            </StackPanel>
+                        </Button>
+                        <Button Command="{Binding OpenServerFolderCommand}" ToolTip.Tip="Open server folder">
+                            <PathIcon Data="{StaticResource IconFolder}" />
+                        </Button>
+                    </StackPanel>
+                </Grid>
+            </Border>
+
+            <!-- Pages: one visible at a time -->
+            <Panel Margin="28,20,28,0">
+                <views:DashboardView IsVisible="{Binding SelectedTabIndex, Converter={x:Static conv:IndexEqualsConverter.Instance}, ConverterParameter=0}" />
+                <views:ProfilesView IsVisible="{Binding SelectedTabIndex, Converter={x:Static conv:IndexEqualsConverter.Instance}, ConverterParameter=1}" />
+                <views:LogsView IsVisible="{Binding SelectedTabIndex, Converter={x:Static conv:IndexEqualsConverter.Instance}, ConverterParameter=2}" />
+                <views:BackupsView IsVisible="{Binding SelectedTabIndex, Converter={x:Static conv:IndexEqualsConverter.Instance}, ConverterParameter=3}" />
+                <views:UpdatesView IsVisible="{Binding SelectedTabIndex, Converter={x:Static conv:IndexEqualsConverter.Instance}, ConverterParameter=4}" />
+                <views:SchedulesView IsVisible="{Binding SelectedTabIndex, Converter={x:Static conv:IndexEqualsConverter.Instance}, ConverterParameter=5}" />
+                <views:SettingsView IsVisible="{Binding SelectedTabIndex, Converter={x:Static conv:IndexEqualsConverter.Instance}, ConverterParameter=6}" />
+            </Panel>
+        </DockPanel>
+    </Grid>
+</Window>

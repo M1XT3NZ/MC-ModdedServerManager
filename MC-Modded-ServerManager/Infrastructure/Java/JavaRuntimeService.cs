@@ -43,7 +43,7 @@ public sealed class JavaRuntimeService : IJavaRuntimeService
             }
 
             var configuredMajor = await TryGetJavaMajorVersionAsync(configuredExecutable, cancellationToken);
-            if (configuredMajor.HasValue && configuredMajor.Value >= requiredMajor.Value)
+            if (configuredMajor.HasValue && IsCompatibleJava(configuredMajor.Value, requiredMajor.Value))
             {
                 return OperationResult<JavaRuntimeResolution>.Ok(BuildResolution(configuredExecutable, configuredMajor.Value));
             }
@@ -83,7 +83,7 @@ public sealed class JavaRuntimeService : IJavaRuntimeService
             if (existing is not null)
             {
                 var version = await TryGetJavaMajorVersionAsync(existing, cancellationToken);
-                if (version.HasValue && version.Value >= requiredMajor)
+                if (version.HasValue && IsCompatibleJava(version.Value, requiredMajor))
                 {
                     return OperationResult<JavaRuntimeResolution>.Ok(BuildResolution(existing, version.Value, isManaged: true));
                 }
@@ -134,7 +134,7 @@ public sealed class JavaRuntimeService : IJavaRuntimeService
             }
 
             var major = await TryGetJavaMajorVersionAsync(javaExe, cancellationToken);
-            if (!major.HasValue || major.Value < requiredMajor)
+            if (!major.HasValue || !IsCompatibleJava(major.Value, requiredMajor))
             {
                 TryDeleteDirectory(runtimeRoot);
                 return OperationResult<JavaRuntimeResolution>.Fail($"Downloaded Java runtime could not be validated as Java {requiredMajor}.");
@@ -246,6 +246,12 @@ public sealed class JavaRuntimeService : IJavaRuntimeService
         var majorPart = version.Split('.')[0];
         return int.TryParse(majorPart, out var major) ? major : null;
     }
+
+    /// <summary>
+    /// Minecraft before 1.17 (and legacy Forge) only runs on Java 8; newer versions accept any Java at or above the minimum.
+    /// </summary>
+    private static bool IsCompatibleJava(int actualMajor, int requiredMajor)
+        => requiredMajor <= 8 ? actualMajor == 8 : actualMajor >= requiredMajor;
 
     private static int? DetermineRequiredJavaMajor(ServerProfile profile)
     {

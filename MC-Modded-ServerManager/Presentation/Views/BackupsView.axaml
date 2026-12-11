@@ -1,0 +1,81 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:conv="using:MC_Modded_ServerManager.Presentation.Converters"
+             x:Class="MC_Modded_ServerManager.Presentation.Views.BackupsView">
+    <Grid ColumnDefinitions="*,16,360" Margin="0,0,0,20">
+
+        <!-- Backup list -->
+        <Border Classes="card" Margin="0" Padding="0">
+            <DockPanel>
+                <Grid DockPanel.Dock="Top" ColumnDefinitions="*,Auto" Margin="20,16,16,12">
+                    <StackPanel>
+                        <TextBlock Text="Backups" Classes="section-title" />
+                        <TextBlock Text="Restoring overwrites the files a backup contains." Classes="muted" FontSize="12" />
+                    </StackPanel>
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Top">
+                        <Button Classes="icon" Command="{Binding RefreshBackupsCommand}" ToolTip.Tip="Refresh">
+                            <PathIcon Data="{StaticResource IconRestart}" />
+                        </Button>
+                        <Button Content="Restore Selected" Classes="danger-outline" Command="{Binding RestoreBackupCommand}" />
+                        <Button Content="Back Up Now" Classes="accent" Command="{Binding BackupCommand}" />
+                    </StackPanel>
+                </Grid>
+                <Panel>
+                    <DataGrid ItemsSource="{Binding Backups}" SelectedItem="{Binding SelectedBackup}" AutoGenerateColumns="False" IsReadOnly="True"
+                              BorderThickness="0,1,0,0" CornerRadius="0">
+                        <DataGrid.Columns>
+                            <DataGridTextColumn Header="Created" Binding="{Binding CreatedAt, StringFormat={}{0:g}, Mode=OneWay}" Width="170" />
+                            <DataGridTextColumn Header="Reason" Binding="{Binding Reason}" Width="140" />
+                            <DataGridTextColumn Header="Size" Binding="{Binding SizeBytes, Converter={x:Static conv:BytesToSizeConverter.Instance}, Mode=OneWay}" Width="100" />
+                            <DataGridTextColumn Header="File" Binding="{Binding FilePath}" Width="*" />
+                        </DataGrid.Columns>
+                    </DataGrid>
+                    <TextBlock Text="No backups yet. Use Back Up Now or enable backups before restarts and updates."
+                               Classes="muted" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="20"
+                               IsVisible="{Binding !Backups.Count}" />
+                </Panel>
+            </DockPanel>
+        </Border>
+
+        <!-- Settings -->
+        <ScrollViewer Grid.Column="2" VerticalScrollBarVisibility="Auto" Padding="0,0,12,0">
+            <StackPanel>
+                <Border Classes="card">
+                    <StackPanel>
+                        <TextBlock Text="Location" Classes="section-title" />
+                        <TextBlock Text="Where backups for this server are written." Classes="section-hint" />
+                        <TextBlock Text="Backup folder" Classes="field-label" />
+                        <TextBox Text="{Binding SelectedProfile.Backup.BackupDirectory}" />
+                    </StackPanel>
+                </Border>
+                <Border Classes="card">
+                    <StackPanel>
+                        <TextBlock Text="Contents" Classes="section-title" />
+                        <TextBlock Text="Worlds and admin files are always included." Classes="section-hint" />
+                        <CheckBox Content="Include config folder" IsChecked="{Binding SelectedProfile.Backup.IncludeConfigFolder}" />
+                        <CheckBox Content="Skip logs" IsChecked="{Binding SelectedProfile.Backup.ExcludeLogs}" />
+                        <CheckBox Content="Skip crash reports" IsChecked="{Binding SelectedProfile.Backup.ExcludeCrashReports}" />
+                        <CheckBox Content="Skip libraries and caches" IsChecked="{Binding SelectedProfile.Backup.ExcludeLibrariesAndCache}" />
+                    </StackPanel>
+                </Border>
+                <Border Classes="card">
+                    <StackPanel>
+                        <TextBlock Text="Retention" Classes="section-title" />
+                        <TextBlock Text="Older backups are deleted after each new backup." Classes="section-hint" />
+                        <Grid ColumnDefinitions="*,16,*">
+                            <StackPanel>
+                                <TextBlock Text="Keep last" Classes="field-label" />
+                                <NumericUpDown Value="{Binding SelectedProfile.Backup.KeepLastBackups}" Minimum="1" Maximum="1000" FormatString="0" Margin="0,0,0,12" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="2">
+                                <TextBlock Text="Delete after (days)" Classes="field-label" />
+                                <NumericUpDown Value="{Binding SelectedProfile.Backup.DeleteBackupsOlderThanDays}" Minimum="1" Maximum="3650" FormatString="0" Margin="0,0,0,12" />
+                            </StackPanel>
+                        </Grid>
+                        <Button Content="Save Changes" Command="{Binding SaveProfileCommand}" HorizontalAlignment="Right" Margin="0" />
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </ScrollViewer>
+    </Grid>
+</UserControl>

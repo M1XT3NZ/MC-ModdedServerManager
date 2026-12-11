@@ -1,0 +1,61 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="MC_Modded_ServerManager.Presentation.Views.SettingsView">
+    <DockPanel>
+        <Border DockPanel.Dock="Bottom" BorderBrush="{StaticResource BorderBrush}" BorderThickness="0,1,0,0" Padding="0,12,0,16">
+            <Grid ColumnDefinitions="*,Auto">
+                <TextBlock Text="These settings apply to the whole app, not a single server." Classes="muted" VerticalAlignment="Center" />
+                <Button Grid.Column="1" Content="Save Settings" Classes="accent" Command="{Binding SaveSettingsCommand}" />
+            </Grid>
+        </Border>
+
+        <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="0,0,12,0">
+            <StackPanel MaxWidth="820" HorizontalAlignment="Left">
+                <Border Classes="card">
+                    <StackPanel>
+                        <TextBlock Text="Defaults for new servers" Classes="section-title" />
+                        <TextBlock Text="Used when you create a server profile." Classes="section-hint" />
+                        <TextBlock Text="Server folder" Classes="field-label" />
+                        <TextBox Text="{Binding Settings.DefaultServerDirectory}" />
+                        <TextBlock Text="Backup folder" Classes="field-label" />
+                        <TextBox Text="{Binding Settings.DefaultBackupDirectory}" />
+                        <TextBlock Text="Java executable" Classes="field-label" />
+                        <TextBox Text="{Binding Settings.DefaultJavaPath}" PlaceholderText="java" />
+                    </StackPanel>
+                </Border>
+
+                <Border Classes="card">
+                    <StackPanel>
+                        <TextBlock Text="Behavior" Classes="section-title" />
+                        <TextBlock Text="How the manager runs on this computer." Classes="section-hint" />
+                        <CheckBox Content="Ask before destructive actions (kill, update)" IsChecked="{Binding Settings.ConfirmBeforeDestructiveOperations}" />
+                        <CheckBox Content="Minimize to the system tray" IsChecked="{Binding Settings.MinimizeToTray}" />
+                        <CheckBox Content="Start with Windows" IsChecked="{Binding Settings.StartWithWindows}" />
+                        <Grid ColumnDefinitions="*,16,*" Margin="0,8,0,0">
+                            <StackPanel>
+                                <TextBlock Text="Keep logs for (days)" Classes="field-label" />
+                                <NumericUpDown Value="{Binding Settings.LogRetentionDays}" Minimum="1" Maximum="365" FormatString="0" Margin="0,0,0,12" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="2">
+                                <TextBlock Text="Parallel downloads" Classes="field-label" />
+                                <NumericUpDown Value="{Binding Settings.MaxConcurrentDownloads}" Minimum="1" Maximum="20" FormatString="0" Margin="0,0,0,12" />
+                            </StackPanel>
+                        </Grid>
+                    </StackPanel>
+                </Border>
+
+                <Border Classes="card">
+                    <StackPanel>
+                        <TextBlock Text="CurseForge API key" Classes="section-title" />
+                        <TextBlock Text="Needed for modpack updates. Stored for the current Windows user with DPAPI; it is never shown again after saving." Classes="section-hint" />
+                        <Grid Classes="input-row" ColumnDefinitions="*,Auto">
+                            <TextBox Text="{Binding CurseForgeApiKeyInput}" PasswordChar="•" PlaceholderText="Paste a new key to replace the saved one" />
+                            <Button Grid.Column="1" Content="Save Key" Classes="accent" Command="{Binding SaveApiKeyCommand}" />
+                        </Grid>
+                        <Button Content="Test Connection" Command="{Binding TestCurseForgeCommand}" Margin="0,12,0,0" />
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </ScrollViewer>
+    </DockPanel>
+</UserControl>
