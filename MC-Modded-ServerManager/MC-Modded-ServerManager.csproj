@@ -24,6 +24,7 @@
       <PackageReference Include="Avalonia.Fonts.Inter" Version="12.2.1" />
       <PackageReference Include="Avalonia.Themes.Fluent" Version="12.2.1" />
       <PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.2" />
+      <PackageReference Include="DnsClient" Version="1.8.0" />
       <PackageReference Include="LiteDB" Version="5.0.21" />
       <PackageReference Include="Microsoft.Extensions.Hosting" Version="11.0.1" />
       <PackageReference Include="Microsoft.Extensions.Http" Version="11.0.1" />

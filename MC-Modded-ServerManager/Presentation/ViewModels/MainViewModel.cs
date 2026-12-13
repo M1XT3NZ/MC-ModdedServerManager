@@ -10,6 +10,7 @@ using MC_Modded_ServerManager.Core.Enums;
 using MC_Modded_ServerManager.Core.Interfaces;
 using MC_Modded_ServerManager.Core.Models;
 using MC_Modded_ServerManager.Infrastructure.Minecraft;
+using MC_Modded_ServerManager.Infrastructure.Networking;
 using MC_Modded_ServerManager.Infrastructure.Storage;
 using MC_Modded_ServerManager.Infrastructure.Windows;
 using MC_Modded_ServerManager.Presentation.Dialogs;
@@ -216,6 +217,37 @@ public sealed partial class MainViewModel : ObservableObject
     public Array UpdateStrategies { get; } = Enum.GetValues<UpdateStrategy>();
 
     private readonly INotificationService _notifications;
+
+    // ---- Server address (subdomain) ----
+    private ServerAddressPlan? _addressPlan;
+    private bool _loadingAddress;
+
+    /// <summary>The app-wide domain, mirrored into Settings.BaseDomain.</summary>
+    [ObservableProperty]
+    private string addressDomain = string.Empty;
+
+    [ObservableProperty]
+    private string addressSubdomain = string.Empty;
+
+    /// <summary>Why no records can be shown (bad domain or name); null when fine.</summary>
+    [ObservableProperty]
+    private string? addressError;
+
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(CheckAddressCommand))]
+    private bool hasAddressPlan;
+
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(CheckAddressCommand))]
+    private bool isCheckingAddress;
+
+    /// <summary>Verified address of the selected server for the header; empty until checked.</summary>
+    [ObservableProperty]
+    private string playerAddress = string.Empty;
+
+    public ObservableCollection<DnsRecordPlan> AddressRecords { get; } = new();
+
+    public ObservableCollection<AddressCheckLine> AddressChecks { get; } = new();
 
     /// <summary>Firewall rule state per port; asking netsh on every checklist refresh would be slow.</summary>
     private readonly Dictionary<int, bool?> _firewallCache = new();
@@ -473,6 +505,7 @@ public sealed partial class MainViewModel : ObservableObject
         OnPropertyChanged(nameof(DailyRestartTimesText));
         AddRestartWarningCommand.NotifyCanExecuteChanged();
         AddAdminMessageTemplateCommand.NotifyCanExecuteChanged();
+        LoadAddressFields();
         if (value is not null)
         {
             foreach (var warning in value.RestartSchedule.Warnings)
@@ -694,6 +727,150 @@ public sealed partial class MainViewModel : ObservableObject
         _firewallCache.Remove(port);
         StatusMessage = result.Message;
         RefreshSetupSteps();
+    }
+
+    partial void OnAddressDomainChanged(string value)
+    {
+        if (_loadingAddress)
+        {
+            return;
+        }
+
+        Settings.BaseDomain = value.Trim();
+        AddressChecks.Clear();
+        RebuildAddressPlan();
+    }
+
+    partial void OnAddressSubdomainChanged(string value)
+    {
+        if (_loadingAddress)
+        {
+            return;
+        }
+
+        if (SelectedProfile is not null)
+        {
+            SelectedProfile.Subdomain = value.Trim().ToLowerInvariant();
+        }
+
+        AddressChecks.Clear();
+        RebuildAddressPlan();
+    }
+
+    private void LoadAddressFields()
+    {
+        _loadingAddress = true;
+        AddressDomain = Settings.BaseDomain;
+        AddressSubdomain = SelectedProfile is null
+            ? string.Empty
+            : string.IsNullOrWhiteSpace(SelectedProfile.Subdomain)
+                ? ServerAddress.SuggestSubdomain(SelectedProfile.ServerName)
+                : SelectedProfile.Subdomain;
+        _loadingAddress = false;
+        AddressChecks.Clear();
+        RebuildAddressPlan();
+    }
+
+    /// <summary>Works out the records for the current domain, name and server port.</summary>
+    private void RebuildAddressPlan()
+    {
+        _addressPlan = null;
+        AddressRecords.Clear();
+        HasAddressPlan = false;
+        AddressError = null;
+        var profile = SelectedProfile;
+        if (profile is null || string.IsNullOrWhiteSpace(AddressDomain))
+        {
+            UpdatePlayerAddress();
+            return;
+        }
+
+        var domain = ServerAddress.NormalizeDomain(AddressDomain);
+        var subdomain = AddressSubdomain.Trim().ToLowerInvariant();
+        var taken = Profiles.FirstOrDefault(other => !ReferenceEquals(other, profile) &&
+                                                     string.Equals(other.Subdomain, subdomain, StringComparison.OrdinalIgnoreCase));
+        AddressError = domain is null
+            ? "Enter the domain that points at this server, like example.com."
+            : !ServerAddress.IsValidLabel(subdomain)
+                ? "Use letters, numbers and hyphens, like atm10."
+                : taken is not null
+                    ? $"{taken.ServerName} already uses {subdomain}. Pick another name."
+                    : null;
+        if (AddressError is null && domain is not null)
+        {
+            _addressPlan = ServerAddress.CreatePlan(domain, subdomain, WindowsFirewall.GetServerPort(profile));
+            foreach (var record in _addressPlan.Records)
+            {
+                AddressRecords.Add(record);
+            }
+
+            HasAddressPlan = true;
+        }
+
+        UpdatePlayerAddress();
+    }
+
+    private static bool IsAddressVerified(ServerProfile profile) =>
+        !string.IsNullOrWhiteSpace(profile.VerifiedAddress) && profile.VerifiedAddressPort == WindowsFirewall.GetServerPort(profile);
+
+    private void UpdatePlayerAddress() =>
+        PlayerAddress = SelectedProfile is { } profile && IsAddressVerified(profile) ? profile.VerifiedAddress : string.Empty;
+
+    private bool CanCheckAddress() => HasAddressPlan && !IsCheckingAddress;
+
+    /// <summary>Looks the records up and remembers the address once everything resolves correctly.</summary>
+    [RelayCommand(CanExecute = nameof(CanCheckAddress))]
+    private async Task CheckAddressAsync()
+    {
+        var profile = SelectedProfile;
+        var plan = _addressPlan;
+        if (profile is null || plan is null)
+        {
+            return;
+        }
+
+        IsCheckingAddress = true;
+        AddressChecks.Clear();
+        try
+        {
+            var result = await ServerAddress.CheckAsync(plan, CancellationToken.None);
+            foreach (var line in result.Lines)
+            {
+                AddressChecks.Add(line);
+            }
+
+            profile.Subdomain = plan.Subdomain;
+            profile.VerifiedAddress = result.Success ? plan.PlayerAddress : string.Empty;
+            profile.VerifiedAddressPort = result.Success ? plan.Port : 0;
+            await _profileRepository.SaveAsync(profile, CancellationToken.None);
+            await _settingsService.SaveAsync(Settings, CancellationToken.None);
+            StatusMessage = result.Success
+                ? $"{plan.PlayerAddress} works."
+                : $"{plan.PlayerAddress} isn't ready yet; see the checks under Server address.";
+        }
+        catch (Exception ex) when (ex is DnsClient.DnsResponseException or System.Net.Sockets.SocketException or TimeoutException)
+        {
+            AddressChecks.Add(new AddressCheckLine(false, $"The DNS lookup failed: {ex.Message}"));
+        }
+        finally
+        {
+            IsCheckingAddress = false;
+            UpdatePlayerAddress();
+            RefreshSetupSteps();
+        }
+    }
+
+    [RelayCommand]
+    private async Task CopyTextAsync(string? text)
+    {
+        var clipboard = DialogService.MainWindow?.Clipboard;
+        if (clipboard is null || string.IsNullOrEmpty(text))
+        {
+            return;
+        }
+
+        await Avalonia.Input.Platform.ClipboardExtensions.SetTextAsync(clipboard, text);
+        StatusMessage = $"Copied {text}";
     }
 
     [RelayCommand]
@@ -1562,6 +1739,11 @@ public sealed partial class MainViewModel : ObservableObject
             _firewallCache.Clear();
             RefreshSetupSteps();
         }
+        else if (value == 1)
+        {
+            // The port may have changed in server.properties.
+            RebuildAddressPlan();
+        }
     }
 
     partial void OnLogFilterChanged(string value)
@@ -1747,6 +1929,14 @@ public sealed partial class MainViewModel : ObservableObject
                 ? $"Enabled on port {profile.Rcon.Port}."
                 : "Turned on automatically at the next start. It lets the manager reconnect to the server after the manager restarts.",
             rconReady, true, "Set up now", SetUpRconCommand));
+
+        var addressVerified = IsAddressVerified(profile);
+        SetupSteps.Add(new SetupStep(
+            "Server address",
+            addressVerified
+                ? $"Players join with {profile.VerifiedAddress}."
+                : "Give players an address like atm10.yourdomain.com instead of an IP. The app shows the DNS records to add.",
+            addressVerified, true, "Set up", GoToCommand, "1"));
 
         if (OperatingSystem.IsWindows())
         {

@@ -121,6 +121,7 @@ public sealed class ServerProcessService : IServerProcessService
             process.Exited += async (_, _) => await OnProcessExitedAsync(profile, managed);
             process.BeginOutputReadLine();
             process.BeginErrorReadLine();
+            StartScriptWatch(profile, managed);
 
             SetState(profile, ServerStatus.Online, $"Online (PID {process.Id})", process.Id, startedAt: DateTimeOffset.UtcNow);
             AppendActivity(profile, "Server process started.");
@@ -152,10 +153,25 @@ public sealed class ServerProcessService : IServerProcessService
             return OperationResult.Ok("Server is already stopped.");
         }
 
+        // A start script that restarts Java when it exits would undo the stop. Freeze the script first,
+        // let Java save and exit, then end the script. Java keeps running while the script is frozen.
+        var javaProcesses = ProcessTree.IsScriptWrapper(managed.Process)
+            ? ProcessTree.FindJavaDescendants(managed.Process)
+            : Array.Empty<Process>();
+        var scriptSuspended = false;
         try
         {
             managed.ExpectedStop = true;
             SetState(profile, ServerStatus.Stopping, "Stopping");
+            if (javaProcesses.Count > 0)
+            {
+                scriptSuspended = ProcessTree.Suspend(managed.Process);
+                if (!scriptSuspended)
+                {
+                    _logger.LogWarning("Could not pause the start script of {ServerName}; it may restart Java once", profile.ServerName);
+                }
+            }
+
             if (options.BroadcastWarning && !string.IsNullOrWhiteSpace(options.WarningMessage))
             {
                 await SendCommandAsync(profile, $"say {options.WarningMessage}", cancellationToken);
@@ -172,18 +188,39 @@ public sealed class ServerProcessService : IServerProcessService
             timeoutCts.CancelAfter(options.Timeout);
             try
             {
+                if (javaProcesses.Count > 0)
+                {
+                    await Task.WhenAll(javaProcesses.Select(java => java.WaitForExitAsync(timeoutCts.Token)));
+                    // Java has saved and exited; what is left is the script's restart loop.
+                    managed.Process.Kill(entireProcessTree: true);
+                }
+
                 await managed.Process.WaitForExitAsync(timeoutCts.Token);
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
                 if (!options.ForceKillOnTimeout)
                 {
+                    // The server keeps running: give the script its crash protection back.
+                    if (scriptSuspended)
+                    {
+                        ProcessTree.Resume(managed.Process);
+                    }
+
+                    managed.ExpectedStop = false;
                     SetState(profile, ServerStatus.Stopping, "Stop timed out; waiting for user action");
                     return OperationResult.Fail("Graceful stop timed out. Force kill is disabled.");
                 }
 
                 managed.Process.Kill(entireProcessTree: true);
                 await managed.Process.WaitForExitAsync(cancellationToken);
+            }
+            finally
+            {
+                foreach (var java in javaProcesses)
+                {
+                    java.Dispose();
+                }
             }
 
             SetState(profile, ServerStatus.Offline, "Offline", lastStoppedAt: DateTimeOffset.UtcNow);
@@ -539,6 +576,8 @@ public sealed class ServerProcessService : IServerProcessService
         _processes.TryRemove(new KeyValuePair<Guid, ManagedServerProcess>(profile.Id, managed));
         _runningServers.Remove(profile.Id);
         managed.Tailer?.Dispose();
+        managed.ScriptWatch?.Dispose();
+        managed.JavaProcess?.Dispose();
         if (managed.ExpectedStop)
         {
             SetState(profile, ServerStatus.Offline, "Offline", lastStoppedAt: DateTimeOffset.UtcNow);
@@ -647,6 +686,11 @@ public sealed class ServerProcessService : IServerProcessService
             Source = source,
             Message = message
         });
+
+        if (MinecraftOutputParser.IsServerReady(message) && _processes.TryGetValue(profile.Id, out var managed))
+        {
+            managed.ServerReady = true;
+        }
 
         TrackPlayers(profile, message);
     }
@@ -764,6 +808,9 @@ public sealed class ServerProcessService : IServerProcessService
 
             process.EnableRaisingEvents = true;
             process.Exited += async (_, _) => await OnProcessExitedAsync(profile, managed);
+            // It was already running, so assume it had finished starting.
+            managed.ServerReady = true;
+            StartScriptWatch(profile, managed);
 
             SetState(profile, ServerStatus.Online, $"Online (PID {process.Id})", process.Id, startedAt: record.StartedAt);
             AppendActivity(profile, $"Reconnected to the running server (PID {process.Id}).");
@@ -778,6 +825,118 @@ public sealed class ServerProcessService : IServerProcessService
         }
 
         return reconnected;
+    }
+
+    /// <summary>
+    /// For servers started through a script: notices when Java exits without the manager stopping it and the
+    /// script's own restart loop starts it again, which the manager would otherwise never see.
+    /// </summary>
+    /// <summary>How long a start script gets to start Java again after it exits (ATM10 waits 10 seconds).</summary>
+    private static readonly TimeSpan ScriptRestartGrace = TimeSpan.FromSeconds(30);
+
+    private void StartScriptWatch(ServerProfile profile, ManagedServerProcess managed)
+    {
+        if (ProcessTree.IsScriptWrapper(managed.Process))
+        {
+            managed.ScriptWatch = new Timer(_ => CheckScriptJava(profile, managed), null, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(5));
+        }
+    }
+
+    private void CheckScriptJava(ServerProfile profile, ManagedServerProcess managed)
+    {
+        if (!Monitor.TryEnter(managed))
+        {
+            return;
+        }
+
+        try
+        {
+            if (managed.ExpectedStop || managed.Process.HasExited)
+            {
+                return;
+            }
+
+            var java = ProcessTree.FindJavaDescendants(managed.Process);
+            var current = java.FirstOrDefault();
+            foreach (var other in java.Skip(1))
+            {
+                other.Dispose();
+            }
+
+            var previous = managed.JavaProcess;
+            if (previous is not null && previous.Id == current?.Id)
+            {
+                current.Dispose();
+                return;
+            }
+
+            managed.JavaProcess = current;
+            if (previous is null)
+            {
+                if (current is not null && managed.WaitingForScriptRestart)
+                {
+                    managed.WaitingForScriptRestart = false;
+                    SetState(profile, ServerStatus.Online, $"Online (PID {managed.Process.Id})", managed.Process.Id, startedAt: DateTimeOffset.UtcNow);
+                }
+                else if (current is null && managed.WaitingForScriptRestart &&
+                         DateTimeOffset.UtcNow - managed.JavaGoneSince > ScriptRestartGrace)
+                {
+                    // The script is not starting Java again (run.bat, for example, waits at "pause" for a key
+                    // that never comes). End it, so the exit is handled like any other: a clean exit counts as
+                    // stopped, anything else as a crash (with "Restart on crash" if enabled).
+                    managed.WaitingForScriptRestart = false;
+                    managed.ExpectedStop = managed.LastJavaExitCode == 0;
+                    AppendActivity(profile, "The start script did not restart the server; ending the script.");
+                    managed.Process.Kill(entireProcessTree: true);
+                }
+
+                return;
+            }
+
+            // The Java the manager knew has exited. If it never finished starting, it was a step of the script
+            // (e.g. a modloader installer run) rather than the server.
+            var wasReady = managed.ServerReady;
+            managed.ServerReady = false;
+            var exitCode = TryGetExitCode(previous);
+            previous.Dispose();
+            if (!wasReady)
+            {
+                return;
+            }
+
+            ResetPlayers(profile, MinecraftOutputParser.ReadMaxPlayers(profile.ServerRootFolder));
+            if (exitCode == 0)
+            {
+                AppendActivity(profile, current is not null
+                    ? "The server stopped and its start script started it again."
+                    : "The server stopped by itself (exit code 0).");
+            }
+            else
+            {
+                var exit = exitCode is { } code ? $"exit code {code}" : "an unknown exit code";
+                SetState(profile, ServerStatus.Crashed, $"Crashed with {exit}; the start script is restarting it", lastCrashAt: DateTimeOffset.UtcNow);
+                AppendLog(profile, "activity", $"Server crashed with {exit}. Its start script is restarting it.");
+            }
+
+            if (current is not null)
+            {
+                SetState(profile, ServerStatus.Online, $"Online (PID {managed.Process.Id})", managed.Process.Id, startedAt: DateTimeOffset.UtcNow);
+            }
+            else
+            {
+                managed.WaitingForScriptRestart = true;
+                managed.JavaGoneSince = DateTimeOffset.UtcNow;
+                managed.LastJavaExitCode = exitCode;
+            }
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            _logger.LogDebug(ex, "Script watch for {ServerName} failed", profile.ServerName);
+        }
+        finally
+        {
+            Monitor.Exit(managed);
+        }
     }
 
     private Process? TryOpenProcess(RunningServerRecord record)
@@ -881,5 +1040,19 @@ public sealed class ServerProcessService : IServerProcessService
         public bool Reconnected { get; init; }
 
         public LogFileTailer? Tailer { get; set; }
+
+        /// <summary>Watches the Java process under a start script; null when Java was launched directly.</summary>
+        public Timer? ScriptWatch { get; set; }
+
+        public Process? JavaProcess { get; set; }
+
+        /// <summary>The current Java process printed its "Done (...)! For help" line.</summary>
+        public bool ServerReady { get; set; }
+
+        public bool WaitingForScriptRestart { get; set; }
+
+        public DateTimeOffset JavaGoneSince { get; set; }
+
+        public int? LastJavaExitCode { get; set; }
     }
 }

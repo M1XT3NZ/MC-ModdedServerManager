@@ -29,6 +29,13 @@ public sealed class ServerProfile
 
     /// <summary>The user hid the dashboard setup checklist for this server.</summary>
     public bool SetupChecklistDismissed { get; set; }
+
+    /// <summary>Name before the app-wide domain, e.g. "atm10" for atm10.example.com.</summary>
+    public string Subdomain { get; set; } = string.Empty;
+
+    /// <summary>Address whose DNS records were last checked and found correct, with the port it was checked for.</summary>
+    public string VerifiedAddress { get; set; } = string.Empty;
+    public int VerifiedAddressPort { get; set; }
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
     public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
 }

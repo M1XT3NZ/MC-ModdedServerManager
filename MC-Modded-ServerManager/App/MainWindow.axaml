@@ -118,6 +118,10 @@
                                 </StackPanel>
                             </Border>
                             <TextBlock Text="{Binding UptimeText}" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource AccentAltBrush}" VerticalAlignment="Center" IsVisible="{Binding UptimeText, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+                            <Button Classes="icon" Padding="6,2" VerticalAlignment="Center" Command="{Binding CopyTextCommand}" CommandParameter="{Binding PlayerAddress}"
+                                    ToolTip.Tip="Server address: click to copy" IsVisible="{Binding PlayerAddress, Converter={x:Static StringConverters.IsNotNullOrEmpty}}">
+                                <TextBlock Text="{Binding PlayerAddress}" Classes="mono" FontSize="12" />
+                            </Button>
                             <TextBlock Text="{Binding SelectedRuntimeState.StatusMessage}" Classes="muted" FontSize="12" VerticalAlignment="Center" />
                         </StackPanel>
                     </StackPanel>

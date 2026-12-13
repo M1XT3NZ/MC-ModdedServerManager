@@ -19,6 +19,9 @@ public sealed class AppSettings
     /// <summary>The unused "New Server" profile that older versions created on first start has been checked for removal.</summary>
     public bool LegacyPlaceholderProfileChecked { get; set; }
 
+    /// <summary>Domain that points at this machine; servers get addresses below it (atm10.example.com).</summary>
+    public string BaseDomain { get; set; } = string.Empty;
+
     /// <summary>The PC only runs servers, so memory suggestions can use most of the RAM.</summary>
     public bool DedicatedServerMachine { get; set; }
 

@@ -34,6 +34,7 @@ The app targets `.NET 10`, uses Avalonia 12 with the Fluent theme (dark), MVVM w
 - DPAPI-protected CurseForge API key storage
 - Minimize to tray, Start with Windows, and per-profile auto-start
 - Discord webhook notifications (start/stop, crashes, players, updates, failed backups)
+- Server addresses on your own domain (atm10.example.com): shows the DNS records to add and checks them
 
 ## Requirements
 
@@ -94,6 +95,7 @@ Until a server is ready, the dashboard lists what is missing, each with a button
 | Server launch files | **Detect** finds a startup script or server jar in the server folder |
 | Minecraft EULA | Writes `eula=true` after you confirm |
 | Remote console (RCON), optional | Enables RCON in `server.properties` with a random password and a free port, and fills in the profile. Also done automatically at every start (see [Closing the Manager](#closing-the-manager)) |
+| Server address, optional | Opens **Server Settings → Server address** (see [Server Address](#server-address)) |
 | Windows Firewall, optional | Adds an inbound TCP rule for the server's port (`server-port`, default 25565). Shows the Windows admin prompt |
 
 **Hide** dismisses the checklist for that server; it comes back if you press **Start** while something required is missing. **Start** also offers to accept the EULA if needed, instead of letting the server stop right away.
@@ -272,6 +274,27 @@ Closing the manager does not stop your servers. Their process IDs are saved in `
 Servers that stopped while the manager was closed are shown as offline, with a note in the log. The manager can't tell whether they stopped cleanly or crashed, so **Restart on crash** does not apply to them.
 
 **Signing out of Windows still stops the servers:** Windows ends every program in your session when you sign out. On a server reached over Remote Desktop, close the Remote Desktop window (disconnect) instead of signing out.
+
+## Server Address
+
+If you own a domain that points at the server, each server can get its own address, such as `atm10.example.com`, so players never type an IP or port. In **Server Settings → Server address**, enter your domain once (it is shared by all servers) and a name for the server. The app shows the records to add at your DNS provider, each with a **Copy** button and a zone-file line:
+
+| Record | Name | Value | When |
+| --- | --- | --- | --- |
+| CNAME | `atm10` | `example.com` | Always |
+| SRV | `_minecraft._tcp.atm10` | priority 0, weight 5, the server's port, target `example.com` | When the server's `server-port` isn't 25565, so players don't need to type `:port` |
+
+If your provider has a proxy or CDN switch (an orange cloud), turn it off for these records; Minecraft can't go through it.
+
+**Check** looks the records up using this PC's own DNS servers (no outside service) and confirms the name and, if needed, the SRV record lead to the same address as your domain. New records can take a few minutes to appear. Once the check passes, the address shows in the header (click to copy) and the checklist step is done. If the server's port changes later, check again.
+
+## Start Scripts with Their Own Restart Loop
+
+Some server packs start through a script that restarts Java whenever it exits. ATM10's `startserver.bat` does this unless the environment variable `ATM10_RESTART` is `false`. NeoForge's `run.bat` instead waits at `pause` once Java exits. Both would defeat a normal stop, so for servers started through a script the manager watches the Java process under the script:
+
+- **Stop / Restart:** the script is paused first so it can't start Java again, `stop` is sent, the manager waits for Java to save and exit, then ends the script.
+- **Crashes:** the script's own restart is left in place. When Java exits without the manager stopping it and the script starts it again, the manager logs it, shows the crash, and reports it to Discord. A clean exit (exit code 0, e.g. an op typing `/stop`) is logged but not counted as a crash.
+- **Scripts that don't restart** (`run.bat` waiting at `pause`): after 30 seconds without a new Java process, the manager ends the script. A crash then counts as a crash (with **Restart on crash** if enabled), and a clean exit counts as stopped.
 
 ## Discord Notifications
 

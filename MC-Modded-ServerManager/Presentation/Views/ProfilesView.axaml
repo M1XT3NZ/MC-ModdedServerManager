@@ -39,6 +39,76 @@
 
                 <Border Classes="card">
                     <StackPanel>
+                        <TextBlock Text="Server address" Classes="section-title" />
+                        <TextBlock Text="Give players a name to join with, like atm10.example.com, instead of an IP address and port. Add the records below at your domain's DNS provider, then Check." Classes="section-hint" />
+                        <Grid ColumnDefinitions="*,16,*">
+                            <StackPanel>
+                                <TextBlock Text="Name for this server" Classes="field-label" />
+                                <TextBox Text="{Binding AddressSubdomain}" PlaceholderText="atm10" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="2">
+                                <TextBlock Text="Your domain (all servers)" Classes="field-label" />
+                                <TextBox Text="{Binding AddressDomain}" PlaceholderText="example.com" />
+                            </StackPanel>
+                        </Grid>
+                        <TextBlock Text="{Binding AddressError}" Foreground="{StaticResource WarningBrush}" TextWrapping="Wrap" Margin="0,8,0,0"
+                                   IsVisible="{Binding AddressError, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+
+                        <StackPanel IsVisible="{Binding HasAddressPlan}" Margin="0,14,0,0">
+                            <TextBlock Text="RECORDS TO ADD" Classes="caption" Margin="0,0,0,8" />
+                            <ItemsControl ItemsSource="{Binding AddressRecords}">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Border Background="{StaticResource PanelAltBrush}" CornerRadius="8" Padding="12,10" Margin="0,0,0,8">
+                                            <StackPanel Spacing="6">
+                                                <Grid ColumnDefinitions="64,*,Auto">
+                                                    <TextBlock Text="Type" Classes="muted" FontSize="12" VerticalAlignment="Center" />
+                                                    <TextBlock Grid.Column="1" Text="{Binding Type}" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                                </Grid>
+                                                <Grid ColumnDefinitions="64,*,Auto">
+                                                    <TextBlock Text="Name" Classes="muted" FontSize="12" VerticalAlignment="Center" />
+                                                    <TextBlock Grid.Column="1" Text="{Binding Host}" Classes="mono" VerticalAlignment="Center" TextWrapping="Wrap" />
+                                                    <Button Grid.Column="2" Content="Copy" Padding="10,3" Command="{Binding $parent[UserControl].DataContext.CopyTextCommand}" CommandParameter="{Binding Host}" />
+                                                </Grid>
+                                                <Grid ColumnDefinitions="64,*,Auto">
+                                                    <TextBlock Text="Value" Classes="muted" FontSize="12" VerticalAlignment="Center" />
+                                                    <TextBlock Grid.Column="1" Text="{Binding Value}" Classes="mono" VerticalAlignment="Center" TextWrapping="Wrap" />
+                                                    <Button Grid.Column="2" Content="Copy" Padding="10,3" Command="{Binding $parent[UserControl].DataContext.CopyTextCommand}" CommandParameter="{Binding Value}" />
+                                                </Grid>
+                                                <Grid ColumnDefinitions="64,*,Auto">
+                                                    <TextBlock Text="Zone file" Classes="muted" FontSize="12" VerticalAlignment="Center" />
+                                                    <TextBlock Grid.Column="1" Text="{Binding ZoneLine}" Classes="mono" FontSize="11" VerticalAlignment="Center" TextWrapping="Wrap" />
+                                                    <Button Grid.Column="2" Content="Copy" Padding="10,3" Command="{Binding $parent[UserControl].DataContext.CopyTextCommand}" CommandParameter="{Binding ZoneLine}" />
+                                                </Grid>
+                                                <TextBlock Text="{Binding Note}" Classes="muted" FontSize="12" TextWrapping="Wrap"
+                                                           IsVisible="{Binding Note, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+                                            </StackPanel>
+                                        </Border>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+
+                            <StackPanel Orientation="Horizontal" Spacing="12" Margin="0,4,0,0">
+                                <Button Content="Check" Classes="accent" Command="{Binding CheckAddressCommand}" />
+                                <TextBlock Text="Checking…" Classes="muted" VerticalAlignment="Center" IsVisible="{Binding IsCheckingAddress}" />
+                            </StackPanel>
+                            <ItemsControl ItemsSource="{Binding AddressChecks}" Margin="0,12,0,0">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Grid ColumnDefinitions="22,*" Margin="0,0,0,6">
+                                            <TextBlock Text="✓" Foreground="{StaticResource AccentAltBrush}" FontWeight="Bold" IsVisible="{Binding Ok}" />
+                                            <TextBlock Text="✗" Foreground="{StaticResource DangerHoverBrush}" FontWeight="Bold" IsVisible="{Binding !Ok}" />
+                                            <TextBlock Grid.Column="1" Text="{Binding Text}" TextWrapping="Wrap" />
+                                        </Grid>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+
+                <Border Classes="card">
+                    <StackPanel>
                         <Grid ColumnDefinitions="*,Auto">
                             <StackPanel>
                                 <TextBlock Text="Launch" Classes="section-title" />
