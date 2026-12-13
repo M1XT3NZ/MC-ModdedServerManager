@@ -9,7 +9,9 @@ using CommunityToolkit.Mvvm.Input;
 using MC_Modded_ServerManager.Core.Enums;
 using MC_Modded_ServerManager.Core.Interfaces;
 using MC_Modded_ServerManager.Core.Models;
+using MC_Modded_ServerManager.Infrastructure.Minecraft;
 using MC_Modded_ServerManager.Infrastructure.Storage;
+using MC_Modded_ServerManager.Infrastructure.Windows;
 using MC_Modded_ServerManager.Presentation.Dialogs;
 using MC_Modded_ServerManager.Presentation.Views;
 using Microsoft.Extensions.Logging;
@@ -32,6 +34,9 @@ public sealed partial class MainViewModel : ObservableObject
     private readonly ILogger<MainViewModel> _logger;
     private readonly Dictionary<Guid, string> _lastAutofilledCurseForgeReferences = new();
     private CancellationTokenSource? _curseForgeAutofillCancellation;
+    private readonly List<string> _commandHistory = new();
+    private int _commandHistoryIndex;
+    private readonly DispatcherTimer _uptimeTimer;
 
     [ObservableProperty]
     [NotifyCanExecuteChangedFor(nameof(StartCommand))]
@@ -48,10 +53,66 @@ public sealed partial class MainViewModel : ObservableObject
     [NotifyCanExecuteChangedFor(nameof(SendBroadcastCommand))]
     [NotifyCanExecuteChangedFor(nameof(SaveProfileCommand))]
     [NotifyCanExecuteChangedFor(nameof(DeleteProfileCommand))]
+    [NotifyCanExecuteChangedFor(nameof(InstallModpackCommand))]
+    [NotifyCanExecuteChangedFor(nameof(DetectLaunchCommand))]
+    [NotifyCanExecuteChangedFor(nameof(AcceptEulaCommand))]
+    [NotifyCanExecuteChangedFor(nameof(SetUpRconCommand))]
+    [NotifyCanExecuteChangedFor(nameof(AllowFirewallCommand))]
+    [NotifyCanExecuteChangedFor(nameof(DismissSetupCommand))]
+    [NotifyCanExecuteChangedFor(nameof(OpenServerFolderCommand))]
+    [NotifyCanExecuteChangedFor(nameof(OpenBackupFolderCommand))]
+    [NotifyCanExecuteChangedFor(nameof(RefreshBackupsCommand))]
+    [NotifyCanExecuteChangedFor(nameof(RefreshLogsCommand))]
+    [NotifyCanExecuteChangedFor(nameof(RefreshNextRestartCommand))]
     private ServerProfile? selectedProfile;
 
     [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(StartCommand))]
+    [NotifyCanExecuteChangedFor(nameof(StopCommand))]
+    [NotifyCanExecuteChangedFor(nameof(RestartCommand))]
+    [NotifyCanExecuteChangedFor(nameof(KillCommand))]
     private ServerRuntimeState? selectedRuntimeState;
+
+    /// <summary>"Up 2h 14m" while the server runs, otherwise empty.</summary>
+    [ObservableProperty]
+    private string uptimeText = string.Empty;
+
+    /// <summary>Names of online players, or a hint when none or unknown.</summary>
+    [ObservableProperty]
+    private string playersText = string.Empty;
+
+    [ObservableProperty]
+    private bool hasCurseForgeApiKey;
+
+    [ObservableProperty]
+    private bool showSetupChecklist;
+
+    public ObservableCollection<SetupStep> SetupSteps { get; } = new();
+
+    public bool HasServers => Profiles.Count > 0;
+
+    /// <summary>Profiles have been read from the database; until then neither the welcome screen nor the pages show.</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowWelcome))]
+    private bool isLoaded;
+
+    /// <summary>True while the "Add a server" page is open on top of existing servers.</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowWelcome))]
+    [NotifyPropertyChangedFor(nameof(ShowServerPages))]
+    private bool isAddingServer;
+
+    public bool ShowWelcome => IsLoaded && (!HasServers || IsAddingServer);
+
+    public bool ShowServerPages => HasServers && !IsAddingServer;
+
+    public string DefaultServerBaseDirectory => GetDefaultServerBaseDirectory();
+
+    /// <summary>Log page filter by kind: All, Problems, Players or Activity.</summary>
+    [ObservableProperty]
+    private string logKindFilter = "All";
+
+    public string[] LogKindFilters { get; } = ["All", "Problems", "Players", "Activity"];
 
     [ObservableProperty]
     private BackupEntry? selectedBackup;
@@ -78,6 +139,9 @@ public sealed partial class MainViewModel : ObservableObject
     [NotifyCanExecuteChangedFor(nameof(CheckForUpdatesCommand))]
     [NotifyCanExecuteChangedFor(nameof(UpdateNowCommand))]
     [NotifyCanExecuteChangedFor(nameof(PreviewUpdateCommand))]
+    [NotifyCanExecuteChangedFor(nameof(InstallModpackCommand))]
+    [NotifyCanExecuteChangedFor(nameof(TestCurseForgeCommand))]
+    [NotifyCanExecuteChangedFor(nameof(RefreshBackupsCommand))]
     private bool isBusy;
 
     [ObservableProperty]
@@ -151,6 +215,11 @@ public sealed partial class MainViewModel : ObservableObject
     public Array UpdateModes { get; } = Enum.GetValues<ModpackUpdateMode>();
     public Array UpdateStrategies { get; } = Enum.GetValues<UpdateStrategy>();
 
+    private readonly INotificationService _notifications;
+
+    /// <summary>Firewall rule state per port; asking netsh on every checklist refresh would be slow.</summary>
+    private readonly Dictionary<int, bool?> _firewallCache = new();
+
     public MainViewModel(
         IServerProfileRepository profileRepository,
         ISettingsService settingsService,
@@ -162,10 +231,12 @@ public sealed partial class MainViewModel : ObservableObject
         IAdminMessageService adminMessageService,
         ILogService logService,
         IStartupRegistrationService startupRegistration,
+        INotificationService notifications,
         AppDataPaths paths,
         ILogger<MainViewModel> logger)
     {
         _startupRegistration = startupRegistration;
+        _notifications = notifications;
         _profileRepository = profileRepository;
         _settingsService = settingsService;
         _serverProcessService = serverProcessService;
@@ -180,7 +251,17 @@ public sealed partial class MainViewModel : ObservableObject
 
         _logService.LogReceived += OnLogReceived;
         _serverProcessService.StateChanged += OnStateChanged;
-        Profiles.CollectionChanged += (_, _) => SyncServerItems();
+        Profiles.CollectionChanged += (_, _) =>
+        {
+            SyncServerItems();
+            OnPropertyChanged(nameof(HasServers));
+            OnPropertyChanged(nameof(ShowWelcome));
+            OnPropertyChanged(nameof(ShowServerPages));
+        };
+
+        _uptimeTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(30) };
+        _uptimeTimer.Tick += (_, _) => UpdateRuntimeTexts();
+        _uptimeTimer.Start();
     }
 
     private async Task ShowEulaNoticeOnceAsync()
@@ -205,8 +286,8 @@ public sealed partial class MainViewModel : ObservableObject
     public async Task LoadAsync()
     {
         Settings = await _settingsService.GetAsync(CancellationToken.None);
-        await ShowEulaNoticeOnceAsync();
-        var profiles = await _profileRepository.GetAllAsync(CancellationToken.None);
+        var profiles = (await _profileRepository.GetAllAsync(CancellationToken.None)).ToList();
+        await RemoveLegacyPlaceholderProfileAsync(profiles);
         Profiles.Clear();
         var needsMetadata = new List<ServerProfile>();
         foreach (var profile in profiles)
@@ -230,18 +311,88 @@ public sealed partial class MainViewModel : ObservableObject
             Profiles.Add(profile);
         }
 
-        if (Profiles.Count == 0)
-        {
-            var profile = CreateProfile("New Server");
-            await _profileRepository.SaveAsync(profile, CancellationToken.None);
-            Profiles.Add(profile);
-        }
-
+        await RefreshApiKeyStateAsync();
+        // Servers keep running when the manager closes; reconnect before auto-start so they are not started twice.
+        var reconnected = _serverProcessService.ReconnectRunningServers(Profiles);
         SelectedProfile = Profiles.FirstOrDefault();
-        StatusMessage = "Loaded profiles.";
+        IsLoaded = true;
+        StatusMessage = Profiles.Count == 0
+            ? "Welcome! Set up your first server to get started."
+            : reconnected.Count > 0
+                ? $"Reconnected to {string.Join(", ", reconnected)}."
+                : "Loaded profiles.";
+        // After loading, so the popup sits over the real first screen instead of an empty one.
+        await ShowEulaNoticeOnceAsync();
         _startupRegistration.Apply(Settings.StartWithWindows);
         _ = FillMissingCurseForgeMetadataAsync(needsMetadata);
         _ = StartAutoStartProfilesAsync();
+    }
+
+    /// <summary>
+    /// Older versions saved an empty "New Server" profile on first start. If that untouched placeholder is the only
+    /// profile, remove it once so the welcome screen can guide setup instead. Never runs again afterwards.
+    /// </summary>
+    private async Task RemoveLegacyPlaceholderProfileAsync(List<ServerProfile> profiles)
+    {
+        if (Settings.LegacyPlaceholderProfileChecked)
+        {
+            return;
+        }
+
+        Settings.LegacyPlaceholderProfileChecked = true;
+        await _settingsService.SaveAsync(Settings, CancellationToken.None);
+
+        if (profiles.Count != 1 || !IsUntouchedPlaceholder(profiles[0]))
+        {
+            return;
+        }
+
+        var placeholder = profiles[0];
+        await _profileRepository.DeleteAsync(placeholder.Id, CancellationToken.None);
+        profiles.Clear();
+        TryDeleteEmptyFolder(placeholder.ServerRootFolder);
+        TryDeleteEmptyFolder(placeholder.Backup.BackupDirectory);
+        _logger.LogInformation("Removed the unused placeholder profile created by an older version.");
+    }
+
+    private static bool IsUntouchedPlaceholder(ServerProfile profile)
+    {
+        return profile.ServerName == "New Server" &&
+               string.IsNullOrWhiteSpace(profile.CurseForge.ModpackReference) &&
+               profile.CurseForge.ProjectId is null &&
+               profile.InstalledModpack is null &&
+               string.IsNullOrWhiteSpace(profile.ServerJarPath) &&
+               string.IsNullOrWhiteSpace(profile.StartupScriptPath) &&
+               !profile.AutoStart &&
+               !profile.Rcon.Enabled &&
+               IsMissingOrEmpty(profile.ServerRootFolder) &&
+               IsMissingOrEmpty(profile.Backup.BackupDirectory);
+    }
+
+    private static bool IsMissingOrEmpty(string? folder)
+    {
+        try
+        {
+            return string.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder) || !Directory.EnumerateFileSystemEntries(folder).Any();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    private static void TryDeleteEmptyFolder(string? folder)
+    {
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(folder) && Directory.Exists(folder) && !Directory.EnumerateFileSystemEntries(folder).Any())
+            {
+                Directory.Delete(folder);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
     }
 
     private async Task StartAutoStartProfilesAsync()
@@ -338,6 +489,8 @@ public sealed partial class MainViewModel : ObservableObject
         if (value is null)
         {
             SelectedRuntimeState = null;
+            UpdateRuntimeTexts();
+            RefreshSetupSteps();
             return;
         }
 
@@ -347,26 +500,371 @@ public sealed partial class MainViewModel : ObservableObject
             AddLogEntry(entry);
         }
 
+        UpdateRuntimeTexts();
+        RefreshSetupSteps();
+
         _ = RefreshBackupsAsync();
         _ = RefreshNextRestartAsync();
     }
 
+    /// <summary>Opens the "Add a server" page (the same page as the first-run welcome).</summary>
     [RelayCommand]
     private async Task NewProfileAsync()
     {
-        var baseDirectory = GetDefaultServerBaseDirectory();
-        var profileName = await DialogService.ShowAsync<string>(new NewProfileDialogWindow(baseDirectory));
-        if (string.IsNullOrWhiteSpace(profileName))
+        await RefreshApiKeyStateAsync();
+        IsAddingServer = true;
+    }
+
+    [RelayCommand]
+    private void CancelAddServer() => IsAddingServer = false;
+
+    /// <summary>Creates the server described by the welcome page's form.</summary>
+    public async Task CreateServerAsync(NewServerRequest request)
+    {
+        IsAddingServer = false;
+        if (!string.IsNullOrWhiteSpace(request.ApiKey))
+        {
+            try
+            {
+                await _settingsService.SetCurseForgeApiKeyAsync(request.ApiKey, CancellationToken.None);
+                await RefreshApiKeyStateAsync();
+            }
+            catch (PlatformNotSupportedException ex)
+            {
+                StatusMessage = ex.Message;
+            }
+        }
+
+        var profile = request.Source == NewServerSource.ExistingFolder
+            ? CreateProfileForExistingFolder(request.Name, request.ExistingFolder)
+            : CreateProfile(request.Name);
+        profile.JavaMemoryMax = request.MemoryMax;
+        profile.JavaMemoryMin = request.MemoryMin;
+
+        if (request.Source == NewServerSource.CurseForgeModpack)
+        {
+            profile.CurseForge.Enabled = true;
+            profile.CurseForge.ModpackReference = request.ModpackReference;
+        }
+
+        await _profileRepository.SaveAsync(profile, CancellationToken.None);
+        Profiles.Add(profile);
+        SelectedProfile = profile;
+        SelectedTabIndex = 0;
+
+        switch (request.Source)
+        {
+            case NewServerSource.CurseForgeModpack:
+                await RunBusyAsync("Installing modpack", token => InstallModpackCoreAsync(profile, token));
+                break;
+            case NewServerSource.ExistingFolder:
+                StatusMessage = ServerFolderInspector.HasLaunchTarget(profile)
+                    ? $"Added {profile.ServerName}."
+                    : $"Added {profile.ServerName}. No start script or server jar was found; see the setup checklist.";
+                break;
+            default:
+                StatusMessage = $"Created {profile.ServerName}. Put your server files in its folder, then use Detect.";
+                break;
+        }
+
+        RefreshSetupSteps();
+        // StartAsync asks for the EULA if the folder hasn't accepted it.
+        if (request.StartWhenReady && ServerFolderInspector.HasLaunchTarget(profile))
+        {
+            await StartAsync();
+        }
+    }
+
+    /// <summary>Installs the profile's modpack for the first time (no confirmation, nothing running to stop).</summary>
+    private async Task<OperationResult> InstallModpackCoreAsync(ServerProfile profile, CancellationToken token)
+    {
+        await EnsureCurseForgeMetadataAsync(profile, token);
+        var result = await _modpackUpdateService.UpdateServerAsync(profile, new ModpackUpdateRequest(), CreateProgress(), token);
+        await _profileRepository.SaveAsync(profile, CancellationToken.None);
+        RefreshSelectedProfileBindings();
+        LatestUpdateMessage = result.Message;
+        return result.Success ? OperationResult.Ok(result.Message) : OperationResult.Fail(result.Message, result.Exception);
+    }
+
+    [RelayCommand(CanExecute = nameof(CanRunProfileCommand))]
+    private async Task InstallModpackAsync()
+    {
+        if (SelectedProfile is null)
         {
             return;
         }
 
-        var profile = CreateProfile(profileName);
-        await _profileRepository.SaveAsync(profile, CancellationToken.None);
-        Profiles.Add(profile);
-        SelectedProfile = profile;
-        SelectedTabIndex = 1;
-        StatusMessage = "Created a new server profile.";
+        if (!HasCurseForgeApiKey)
+        {
+            SelectedTabIndex = 6;
+            StatusMessage = "Add your CurseForge API key first.";
+            return;
+        }
+
+        await RunBusyAsync("Installing modpack", token => InstallModpackCoreAsync(SelectedProfile, token));
+    }
+
+    [RelayCommand(CanExecute = nameof(HasSelectedProfile))]
+    private async Task DetectLaunchAsync()
+    {
+        if (SelectedProfile is null)
+        {
+            return;
+        }
+
+        var detection = ServerFolderInspector.DetectLaunch(SelectedProfile.ServerRootFolder);
+        if (ServerFolderInspector.ApplyLaunch(SelectedProfile, detection))
+        {
+            await _profileRepository.SaveAsync(SelectedProfile, CancellationToken.None);
+            RefreshSelectedProfileBindings();
+        }
+
+        StatusMessage = detection.Describe();
+        RefreshSetupSteps();
+    }
+
+    [RelayCommand(CanExecute = nameof(HasSelectedProfile))]
+    private async Task AcceptEulaAsync()
+    {
+        if (SelectedProfile is null)
+        {
+            return;
+        }
+
+        if (!await DialogService.ConfirmAsync(
+                "Minecraft EULA",
+                "Minecraft servers only run after you accept the Minecraft End User License Agreement " +
+                "(https://aka.ms/MinecraftEULA). Accept it for this server?",
+                "I accept"))
+        {
+            return;
+        }
+
+        try
+        {
+            ServerFolderInspector.AcceptEula(ServerFolderInspector.GetServerDirectory(SelectedProfile));
+            StatusMessage = "EULA accepted.";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            StatusMessage = $"Could not write eula.txt: {ex.Message}";
+        }
+
+        RefreshSetupSteps();
+    }
+
+    [RelayCommand(CanExecute = nameof(HasSelectedProfile))]
+    private async Task SetUpRconAsync()
+    {
+        if (SelectedProfile is null)
+        {
+            return;
+        }
+
+        try
+        {
+            ServerFolderInspector.EnableRcon(SelectedProfile, Profiles);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            StatusMessage = $"Could not update server.properties: {ex.Message}";
+            return;
+        }
+
+        await _profileRepository.SaveAsync(SelectedProfile, CancellationToken.None);
+        RefreshSelectedProfileBindings();
+        var running = SelectedRuntimeState?.Status is ServerStatus.Online or ServerStatus.Starting;
+        StatusMessage = running
+            ? $"RCON enabled on port {SelectedProfile.Rcon.Port}. Restart the server to apply it."
+            : $"RCON enabled on port {SelectedProfile.Rcon.Port}.";
+        RefreshSetupSteps();
+    }
+
+    /// <summary>Adds an inbound Windows Firewall rule for the server's port (shows the admin prompt).</summary>
+    [RelayCommand(CanExecute = nameof(HasSelectedProfile))]
+    private async Task AllowFirewallAsync()
+    {
+        if (SelectedProfile is null || !OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var port = WindowsFirewall.GetServerPort(SelectedProfile);
+        var result = await WindowsFirewall.AllowPortAsync(port);
+        _firewallCache.Remove(port);
+        StatusMessage = result.Message;
+        RefreshSetupSteps();
+    }
+
+    [RelayCommand]
+    private async Task TestDiscordAsync()
+    {
+        var result = await _notifications.SendTestAsync(Settings.DiscordWebhookUrl, CancellationToken.None);
+        StatusMessage = result.Message;
+    }
+
+    [RelayCommand(CanExecute = nameof(HasSelectedProfile))]
+    private async Task DismissSetupAsync()
+    {
+        if (SelectedProfile is null)
+        {
+            return;
+        }
+
+        SelectedProfile.SetupChecklistDismissed = true;
+        await _profileRepository.SaveAsync(SelectedProfile, CancellationToken.None);
+        RefreshSetupSteps();
+    }
+
+    [RelayCommand]
+    private void GoTo(string? page)
+    {
+        if (int.TryParse(page, out var index))
+        {
+            SelectedTabIndex = index;
+        }
+    }
+
+    /// <summary>Picks a folder for a path field. Target: ServerRoot, WorkingDirectory, BackupDirectory, DefaultServerDirectory, DefaultBackupDirectory.</summary>
+    [RelayCommand]
+    private async Task BrowseFolderAsync(string? target)
+    {
+        var storage = DialogService.MainWindow?.StorageProvider;
+        if (storage is null || target is null)
+        {
+            return;
+        }
+
+        var folders = await storage.OpenFolderPickerAsync(new FolderPickerOpenOptions { Title = "Choose a folder", AllowMultiple = false });
+        var path = folders.FirstOrDefault()?.TryGetLocalPath();
+        if (path is null)
+        {
+            return;
+        }
+
+        switch (target)
+        {
+            case "DefaultServerDirectory":
+                Settings.DefaultServerDirectory = path;
+                OnPropertyChanged(nameof(Settings));
+                return;
+            case "DefaultBackupDirectory":
+                Settings.DefaultBackupDirectory = path;
+                OnPropertyChanged(nameof(Settings));
+                return;
+        }
+
+        if (SelectedProfile is null)
+        {
+            return;
+        }
+
+        switch (target)
+        {
+            case "ServerRoot":
+                SelectedProfile.ServerRootFolder = path;
+                break;
+            case "WorkingDirectory":
+                SelectedProfile.WorkingDirectory = path;
+                break;
+            case "BackupDirectory":
+                SelectedProfile.Backup.BackupDirectory = path;
+                break;
+            case "BackupCopyDirectory":
+                SelectedProfile.Backup.CopyToDirectory = path;
+                break;
+        }
+
+        RefreshSelectedProfileBindings();
+    }
+
+    /// <summary>Picks a file for a path field. Target: Java, ServerJar, StartupScript, DefaultJava.</summary>
+    [RelayCommand]
+    private async Task BrowseFileAsync(string? target)
+    {
+        var storage = DialogService.MainWindow?.StorageProvider;
+        if (storage is null || target is null)
+        {
+            return;
+        }
+
+        var filter = target switch
+        {
+            "ServerJar" => new FilePickerFileType("Server jar") { Patterns = ["*.jar"] },
+            "StartupScript" => new FilePickerFileType("Startup script") { Patterns = ["*.bat", "*.cmd", "*.sh"] },
+            _ => new FilePickerFileType("Java") { Patterns = OperatingSystem.IsWindows() ? ["java.exe", "javaw.exe"] : ["java"] }
+        };
+
+        IStorageFolder? start = null;
+        if (SelectedProfile is not null && target is "ServerJar" or "StartupScript" && Directory.Exists(SelectedProfile.ServerRootFolder))
+        {
+            start = await storage.TryGetFolderFromPathAsync(SelectedProfile.ServerRootFolder);
+        }
+
+        var files = await storage.OpenFilePickerAsync(new FilePickerOpenOptions
+        {
+            Title = "Choose a file",
+            AllowMultiple = false,
+            FileTypeFilter = [filter],
+            SuggestedStartLocation = start
+        });
+        var path = files.FirstOrDefault()?.TryGetLocalPath();
+        if (path is null)
+        {
+            return;
+        }
+
+        if (target == "DefaultJava")
+        {
+            Settings.DefaultJavaPath = path;
+            OnPropertyChanged(nameof(Settings));
+            return;
+        }
+
+        if (SelectedProfile is null)
+        {
+            return;
+        }
+
+        switch (target)
+        {
+            case "Java":
+                SelectedProfile.JavaExecutablePath = path;
+                break;
+            case "ServerJar":
+                SelectedProfile.ServerJarPath = RelativeToRoot(SelectedProfile, path);
+                SelectedProfile.UseStartupScript = false;
+                break;
+            case "StartupScript":
+                SelectedProfile.StartupScriptPath = RelativeToRoot(SelectedProfile, path);
+                SelectedProfile.UseStartupScript = true;
+                break;
+        }
+
+        RefreshSelectedProfileBindings();
+    }
+
+    private static string RelativeToRoot(ServerProfile profile, string path)
+    {
+        if (string.IsNullOrWhiteSpace(profile.ServerRootFolder))
+        {
+            return path;
+        }
+
+        var relative = Path.GetRelativePath(profile.ServerRootFolder, path);
+        return relative.StartsWith("..", StringComparison.Ordinal) || Path.IsPathRooted(relative) ? path : relative;
+    }
+
+    [RelayCommand(CanExecute = nameof(HasSelectedProfile))]
+    private void OpenBackupFolder()
+    {
+        if (SelectedProfile is null || string.IsNullOrWhiteSpace(SelectedProfile.Backup.BackupDirectory))
+        {
+            return;
+        }
+
+        Directory.CreateDirectory(SelectedProfile.Backup.BackupDirectory);
+        OpenFolder(SelectedProfile.Backup.BackupDirectory);
     }
 
     [RelayCommand(CanExecute = nameof(HasSelectedProfile))]
@@ -380,6 +878,7 @@ public sealed partial class MainViewModel : ObservableObject
         await _profileRepository.SaveAsync(SelectedProfile, CancellationToken.None);
         RefreshServerItem(SelectedProfile);
         await RefreshNextRestartAsync();
+        RefreshSetupSteps();
         StatusMessage = "Profile saved.";
     }
 
@@ -464,16 +963,66 @@ public sealed partial class MainViewModel : ObservableObject
         StatusMessage = "Profile deleted.";
     }
 
-    [RelayCommand(CanExecute = nameof(CanRunProfileCommand))]
-    private async Task StartAsync() => await RunBusyAsync("Starting server", token => _serverProcessService.StartAsync(SelectedProfile!, token));
+    [RelayCommand(CanExecute = nameof(CanStart))]
+    private async Task StartAsync()
+    {
+        if (SelectedProfile is null || !await EnsureReadyToStartAsync(SelectedProfile))
+        {
+            return;
+        }
 
-    [RelayCommand(CanExecute = nameof(CanRunProfileCommand))]
+        await RunBusyAsync("Starting server", token => _serverProcessService.StartAsync(SelectedProfile, token));
+    }
+
+    /// <summary>Catches the two first-start problems (no server files, EULA not accepted) before launching.</summary>
+    private async Task<bool> EnsureReadyToStartAsync(ServerProfile profile)
+    {
+        if (!ServerFolderInspector.HasLaunchTarget(profile))
+        {
+            profile.SetupChecklistDismissed = false;
+            SelectedTabIndex = 0;
+            RefreshSetupSteps();
+            StatusMessage = profile.CurseForge.Enabled && profile.InstalledModpack is null
+                ? "Nothing to start yet: install the modpack first (see the setup checklist)."
+                : "Nothing to start yet: no start script or server jar is set. Use Detect, or set one in Server Settings.";
+            return false;
+        }
+
+        var serverDirectory = ServerFolderInspector.GetServerDirectory(profile);
+        if (ServerFolderInspector.IsEulaAccepted(serverDirectory))
+        {
+            return true;
+        }
+
+        if (!await DialogService.ConfirmAsync(
+                "Minecraft EULA",
+                "This server hasn't accepted the Minecraft End User License Agreement yet, so it would stop right after starting. " +
+                "Accept the EULA (https://aka.ms/MinecraftEULA) and start?",
+                "Accept and start"))
+        {
+            return false;
+        }
+
+        try
+        {
+            ServerFolderInspector.AcceptEula(serverDirectory);
+            RefreshSetupSteps();
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            StatusMessage = $"Could not write eula.txt: {ex.Message}";
+            return false;
+        }
+    }
+
+    [RelayCommand(CanExecute = nameof(CanStop))]
     private async Task StopAsync() => await RunBusyAsync("Stopping server", token => _serverProcessService.StopAsync(SelectedProfile!, null, token));
 
-    [RelayCommand(CanExecute = nameof(CanRunProfileCommand))]
+    [RelayCommand(CanExecute = nameof(CanStop))]
     private async Task RestartAsync() => await RunBusyAsync("Restarting server", token => _serverProcessService.RestartAsync(SelectedProfile!, token));
 
-    [RelayCommand(CanExecute = nameof(CanRunProfileCommand))]
+    [RelayCommand(CanExecute = nameof(CanKill))]
     private async Task KillAsync()
     {
         if (SelectedProfile is null)
@@ -502,8 +1051,18 @@ public sealed partial class MainViewModel : ObservableObject
             return;
         }
 
-        var command = ConsoleCommandText;
+        var command = ConsoleCommandText.Trim();
         ConsoleCommandText = string.Empty;
+        if (_commandHistory.Count == 0 || _commandHistory[^1] != command)
+        {
+            _commandHistory.Add(command);
+            if (_commandHistory.Count > 50)
+            {
+                _commandHistory.RemoveAt(0);
+            }
+        }
+
+        _commandHistoryIndex = _commandHistory.Count;
         var result = await _serverProcessService.SendCommandAsync(SelectedProfile, command, CancellationToken.None);
         StatusMessage = result.Success ? "Command sent." : result.Message;
     }
@@ -518,6 +1077,10 @@ public sealed partial class MainViewModel : ObservableObject
 
         var result = await _adminMessageService.BroadcastAsync(SelectedProfile, BroadcastMessageText, CancellationToken.None);
         StatusMessage = result.Success ? "Broadcast sent." : result.Message;
+        if (result.Success)
+        {
+            BroadcastMessageText = string.Empty;
+        }
     }
 
     [RelayCommand(CanExecute = nameof(CanRunProfileCommand))]
@@ -753,6 +1316,8 @@ public sealed partial class MainViewModel : ObservableObject
         }
 
         CurseForgeApiKeyInput = string.Empty;
+        await RefreshApiKeyStateAsync();
+        RefreshSetupSteps();
         StatusMessage = "CurseForge API key saved with Windows DPAPI protection.";
     }
 
@@ -842,7 +1407,7 @@ public sealed partial class MainViewModel : ObservableObject
             await _profileRepository.SaveAsync(profile, CancellationToken.None);
             if (SelectedProfile?.Id == profileId)
             {
-                OnPropertyChanged(nameof(SelectedProfile));
+                RefreshSelectedProfileBindings();
             }
         }
         catch (OperationCanceledException)
@@ -919,6 +1484,9 @@ public sealed partial class MainViewModel : ObservableObject
             CurrentOperationText = "Idle";
             CurrentProgressPercent = 0;
             SelectedRuntimeState = SelectedProfile is null ? null : _serverProcessService.GetRuntimeState(SelectedProfile);
+            NotifyLifecycleCommands();
+            UpdateRuntimeTexts();
+            RefreshSetupSteps();
         }
     }
 
@@ -952,6 +1520,13 @@ public sealed partial class MainViewModel : ObservableObject
                 // The service mutates one state object, so the setter alone would not notify bindings.
                 OnPropertyChanged(nameof(SelectedRuntimeState));
                 StatusMessage = state.StatusMessage;
+                NotifyLifecycleCommands();
+                UpdateRuntimeTexts();
+                if (state.Status is ServerStatus.Online or ServerStatus.Offline or ServerStatus.Crashed)
+                {
+                    // The server may have written eula.txt or server.properties.
+                    RefreshSetupSteps();
+                }
             }
         });
     }
@@ -977,6 +1552,18 @@ public sealed partial class MainViewModel : ObservableObject
         }
     }
 
+    partial void OnLogKindFilterChanged(string value) => OnLogFilterChanged(LogFilter);
+
+    partial void OnSelectedTabIndexChanged(int value)
+    {
+        if (value == 0)
+        {
+            // Pick up firewall changes made outside the app.
+            _firewallCache.Clear();
+            RefreshSetupSteps();
+        }
+    }
+
     partial void OnLogFilterChanged(string value)
     {
         if (SelectedProfile is null)
@@ -998,6 +1585,18 @@ public sealed partial class MainViewModel : ObservableObject
 
     private bool MatchesLogFilter(ServerLogEntry entry)
     {
+        var kindMatches = LogKindFilter switch
+        {
+            "Problems" => entry.Kind is LogEntryKind.Warning or LogEntryKind.Error or LogEntryKind.Crash,
+            "Players" => entry.Kind is LogEntryKind.PlayerJoined or LogEntryKind.PlayerLeft,
+            "Activity" => entry.Kind is LogEntryKind.Activity or LogEntryKind.Crash,
+            _ => true
+        };
+        if (!kindMatches)
+        {
+            return false;
+        }
+
         return string.IsNullOrWhiteSpace(LogFilter) ||
                entry.Message.Contains(LogFilter, StringComparison.OrdinalIgnoreCase) ||
                entry.Source.Contains(LogFilter, StringComparison.OrdinalIgnoreCase) ||
@@ -1006,6 +1605,171 @@ public sealed partial class MainViewModel : ObservableObject
 
     private bool HasSelectedProfile() => SelectedProfile is not null;
     private bool CanRunProfileCommand() => SelectedProfile is not null && !IsBusy;
+
+    private ServerStatus CurrentStatus => SelectedRuntimeState?.Status ?? ServerStatus.Offline;
+    private bool CanStart() => CanRunProfileCommand() && CurrentStatus is ServerStatus.Offline or ServerStatus.Crashed;
+    private bool CanStop() => CanRunProfileCommand() && CurrentStatus is ServerStatus.Online or ServerStatus.Starting or ServerStatus.Restarting;
+    private bool CanKill() => CanRunProfileCommand() && CurrentStatus is not (ServerStatus.Offline or ServerStatus.Crashed);
+
+    private void NotifyLifecycleCommands()
+    {
+        StartCommand.NotifyCanExecuteChanged();
+        StopCommand.NotifyCanExecuteChanged();
+        RestartCommand.NotifyCanExecuteChanged();
+        KillCommand.NotifyCanExecuteChanged();
+    }
+
+    /// <summary>Steps back through sent console commands (Up arrow). Returns the command to show.</summary>
+    public string? PreviousCommand()
+    {
+        if (_commandHistory.Count == 0)
+        {
+            return null;
+        }
+
+        _commandHistoryIndex = Math.Max(0, _commandHistoryIndex - 1);
+        return _commandHistory[_commandHistoryIndex];
+    }
+
+    /// <summary>Steps forward through sent console commands (Down arrow); empty past the newest.</summary>
+    public string NextCommand()
+    {
+        _commandHistoryIndex = Math.Min(_commandHistory.Count, _commandHistoryIndex + 1);
+        return _commandHistoryIndex < _commandHistory.Count ? _commandHistory[_commandHistoryIndex] : string.Empty;
+    }
+
+    private async Task RefreshApiKeyStateAsync()
+    {
+        try
+        {
+            HasCurseForgeApiKey = !string.IsNullOrWhiteSpace(await _settingsService.GetCurseForgeApiKeyAsync(CancellationToken.None));
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Could not read the CurseForge API key");
+            HasCurseForgeApiKey = false;
+        }
+    }
+
+    /// <summary>Re-reads every SelectedProfile.* binding after code changed the profile's plain properties.</summary>
+    private void RefreshSelectedProfileBindings()
+    {
+        // Profiles are plain objects, and re-announcing the same instance does not make Avalonia re-read
+        // nested paths. Swap the field to null and back without running the selection-change logic.
+#pragma warning disable MVVMTK0034
+        var profile = selectedProfile;
+        selectedProfile = null;
+        OnPropertyChanged(nameof(SelectedProfile));
+        selectedProfile = profile;
+#pragma warning restore MVVMTK0034
+        OnPropertyChanged(nameof(SelectedProfile));
+        OnPropertyChanged(nameof(DailyRestartTimesText));
+        if (SelectedProfile is not null)
+        {
+            RefreshServerItem(SelectedProfile);
+        }
+    }
+
+    private void UpdateRuntimeTexts()
+    {
+        var state = SelectedRuntimeState;
+        UptimeText = state?.Status == ServerStatus.Online && state.StartedAt is not null
+            ? $"Up {FormatDuration(state.Uptime)}"
+            : string.Empty;
+        PlayersText = state is null || state.OnlinePlayers is null
+            ? (state?.Status == ServerStatus.Online ? "Waiting for the player list" : "Server offline")
+            : state.Players.Count > 0
+                ? string.Join(", ", state.Players)
+                : "Nobody online";
+    }
+
+    private static string FormatDuration(TimeSpan span) => span.TotalDays >= 1
+        ? $"{(int)span.TotalDays}d {span.Hours}h"
+        : span.TotalHours >= 1
+            ? $"{(int)span.TotalHours}h {span.Minutes}m"
+            : $"{Math.Max(1, span.Minutes)}m";
+
+    /// <summary>Rebuilds the dashboard setup checklist from the profile and its server folder.</summary>
+    private void RefreshSetupSteps()
+    {
+        SetupSteps.Clear();
+        var profile = SelectedProfile;
+        if (profile is null)
+        {
+            ShowSetupChecklist = false;
+            return;
+        }
+
+        var serverDirectory = ServerFolderInspector.GetServerDirectory(profile);
+        var hasLaunch = ServerFolderInspector.HasLaunchTarget(profile);
+        var usesCurseForge = profile.CurseForge.Enabled && !string.IsNullOrWhiteSpace(profile.CurseForge.ModpackReference);
+
+        if (usesCurseForge)
+        {
+            SetupSteps.Add(new SetupStep(
+                "CurseForge API key",
+                HasCurseForgeApiKey ? "Saved for all servers." : "Needed to download modpacks. It's free from the CurseForge console.",
+                HasCurseForgeApiKey, false, "Add key", GoToCommand, "6"));
+        }
+
+        if (usesCurseForge && profile.InstalledModpack is null)
+        {
+            SetupSteps.Add(new SetupStep(
+                "Install the modpack",
+                "Downloads the server pack and its modloader into the server folder.",
+                false, false, "Install now", InstallModpackCommand));
+        }
+        else
+        {
+            var launch = profile.UseStartupScript ? profile.StartupScriptPath : profile.ServerJarPath;
+            SetupSteps.Add(new SetupStep(
+                "Server launch files",
+                hasLaunch
+                    ? $"Starts with {launch}."
+                    : "Put a server jar or start script in the server folder, then detect it.",
+                hasLaunch, false, "Detect", DetectLaunchCommand));
+        }
+
+        // A modpack install writes eula.txt itself, so only ask once the server files exist.
+        if (!usesCurseForge || profile.InstalledModpack is not null)
+        {
+            var eulaAccepted = ServerFolderInspector.IsEulaAccepted(serverDirectory);
+            SetupSteps.Add(new SetupStep(
+                "Minecraft EULA",
+                eulaAccepted ? "Accepted." : "Minecraft servers won't start until the EULA is accepted.",
+                eulaAccepted, false, "Accept", AcceptEulaCommand));
+        }
+
+        var rconReady = profile.Rcon.Enabled && !string.IsNullOrWhiteSpace(profile.Rcon.Password);
+        SetupSteps.Add(new SetupStep(
+            "Remote console (RCON)",
+            rconReady
+                ? $"Enabled on port {profile.Rcon.Port}."
+                : "Turned on automatically at the next start. It lets the manager reconnect to the server after the manager restarts.",
+            rconReady, true, "Set up now", SetUpRconCommand));
+
+        if (OperatingSystem.IsWindows())
+        {
+            var port = WindowsFirewall.GetServerPort(profile);
+            if (!_firewallCache.TryGetValue(port, out var allowed))
+            {
+                allowed = WindowsFirewall.IsPortAllowed(port);
+                _firewallCache[port] = allowed;
+            }
+
+            if (allowed is not null)
+            {
+                SetupSteps.Add(new SetupStep(
+                    "Windows Firewall",
+                    allowed.Value
+                        ? $"Players can connect on port {port}."
+                        : $"Windows blocks incoming connections by default. Allow port {port} so players outside this PC can join.",
+                    allowed.Value, true, $"Allow port {port}", AllowFirewallCommand));
+            }
+        }
+
+        ShowSetupChecklist = !profile.SetupChecklistDismissed && SetupSteps.Any(step => !step.IsDone);
+    }
     private bool CanRestoreBackup() => SelectedProfile is not null && SelectedBackup is not null && !IsBusy;
 
     private ServerProfile CreateProfile(string profileName)
@@ -1039,6 +1803,39 @@ public sealed partial class MainViewModel : ObservableObject
                 BackupDirectory = backupDirectory
             }
         };
+    }
+
+    /// <summary>A profile for server files the user already has; launch files and RCON are read from the folder.</summary>
+    private ServerProfile CreateProfileForExistingFolder(string profileName, string folder)
+    {
+        var name = string.IsNullOrWhiteSpace(profileName) ? Path.GetFileName(folder.TrimEnd('\\', '/')) : profileName.Trim();
+        var backupName = SanitizeProfileFolderName(name);
+        var backupDirectory = Path.Combine(_paths.Backups, backupName);
+        for (var suffix = 2; IsProfileFolderInUse(string.Empty, backupDirectory); suffix++)
+        {
+            backupDirectory = Path.Combine(_paths.Backups, $"{backupName} ({suffix})");
+        }
+
+        Directory.CreateDirectory(backupDirectory);
+        var profile = new ServerProfile
+        {
+            ServerName = name,
+            ServerRootFolder = folder,
+            JavaExecutablePath = string.IsNullOrWhiteSpace(Settings.DefaultJavaPath) ? "java" : Settings.DefaultJavaPath,
+            Backup = new BackupSettings { BackupDirectory = backupDirectory }
+        };
+
+        ServerFolderInspector.ApplyLaunch(profile, ServerFolderInspector.DetectLaunch(folder));
+        try
+        {
+            ServerFolderInspector.ImportRcon(profile, ServerFolderInspector.ReadProperties(ServerFolderInspector.GetServerDirectory(profile)));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _logger.LogDebug(ex, "Could not read server.properties in {Folder}", folder);
+        }
+
+        return profile;
     }
 
     private bool IsProfileFolderInUse(string serverRoot, string backupDirectory)

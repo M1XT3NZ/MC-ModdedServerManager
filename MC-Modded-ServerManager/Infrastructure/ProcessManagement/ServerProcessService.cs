@@ -17,17 +17,23 @@ public sealed class ServerProcessService : IServerProcessService
     private readonly ILogService _logService;
     private readonly IJavaRuntimeService _javaRuntimeService;
     private readonly IRconService _rconService;
+    private readonly IServerProfileRepository _profileRepository;
+    private readonly RunningServerStore _runningServers;
     private readonly ILogger<ServerProcessService> _logger;
 
     public ServerProcessService(
         ILogService logService,
         IJavaRuntimeService javaRuntimeService,
         IRconService rconService,
+        IServerProfileRepository profileRepository,
+        RunningServerStore runningServers,
         ILogger<ServerProcessService> logger)
     {
         _logService = logService;
         _javaRuntimeService = javaRuntimeService;
         _rconService = rconService;
+        _profileRepository = profileRepository;
+        _runningServers = runningServers;
         _logger = logger;
     }
 
@@ -78,6 +84,7 @@ public sealed class ServerProcessService : IServerProcessService
         try
         {
             SetState(profile, ServerStatus.Starting, "Starting");
+            await EnsureRconAsync(profile, cancellationToken);
             var useStartupScript = ShouldUseStartupScript(profile);
             var javaRuntime = await _javaRuntimeService.ResolveAsync(profile, cancellationToken);
             var resolvedJava = javaRuntime.Success ? javaRuntime.Value : null;
@@ -106,6 +113,7 @@ public sealed class ServerProcessService : IServerProcessService
 
             var managed = new ManagedServerProcess(process, profile);
             _processes[profile.Id] = managed;
+            RememberRunning(profile, process);
             ResetPlayers(profile, MinecraftOutputParser.ReadMaxPlayers(profile.ServerRootFolder));
 
             process.OutputDataReceived += (_, e) => AppendProcessOutput(profile, "stdout", e.Data);
@@ -116,7 +124,6 @@ public sealed class ServerProcessService : IServerProcessService
 
             SetState(profile, ServerStatus.Online, $"Online (PID {process.Id})", process.Id, startedAt: DateTimeOffset.UtcNow);
             AppendActivity(profile, "Server process started.");
-            await Task.CompletedTask;
             return OperationResult.Ok("Server started.");
         }
         catch (OperationCanceledException)
@@ -252,6 +259,13 @@ public sealed class ServerProcessService : IServerProcessService
             return OperationResult.Fail("Server process is not running and RCON did not handle the command.");
         }
 
+        if (managed.Reconnected)
+        {
+            return OperationResult.Fail(profile.Rcon.Enabled
+                ? "RCON did not answer. The server may still be starting; try again in a moment."
+                : "This server was started before the manager last restarted, so commands need RCON. Turn on RCON and restart the server once.");
+        }
+
         try
         {
             await managed.Process.StandardInput.WriteLineAsync(command.AsMemory(), cancellationToken);
@@ -279,6 +293,11 @@ public sealed class ServerProcessService : IServerProcessService
             {
                 return OperationResult.Ok("Player list refreshed over RCON.");
             }
+        }
+
+        if (managed.Reconnected)
+        {
+            return OperationResult.Fail("RCON did not answer the list command.");
         }
 
         // Fall back to stdin; the reply arrives on stdout and is picked up by AppendProcessOutput.
@@ -517,15 +536,18 @@ public sealed class ServerProcessService : IServerProcessService
 
     private async Task OnProcessExitedAsync(ServerProfile profile, ManagedServerProcess managed)
     {
-        _processes.TryRemove(profile.Id, out _);
+        _processes.TryRemove(new KeyValuePair<Guid, ManagedServerProcess>(profile.Id, managed));
+        _runningServers.Remove(profile.Id);
+        managed.Tailer?.Dispose();
         if (managed.ExpectedStop)
         {
             SetState(profile, ServerStatus.Offline, "Offline", lastStoppedAt: DateTimeOffset.UtcNow);
             return;
         }
 
-        SetState(profile, ServerStatus.Crashed, $"Crashed with exit code {managed.Process.ExitCode}", lastCrashAt: DateTimeOffset.UtcNow);
-        AppendLog(profile, "activity", $"Server crashed with exit code {managed.Process.ExitCode}.");
+        var exit = TryGetExitCode(managed.Process) is { } code ? $"exit code {code}" : "an unknown exit code";
+        SetState(profile, ServerStatus.Crashed, $"Crashed with {exit}", lastCrashAt: DateTimeOffset.UtcNow);
+        AppendLog(profile, "activity", $"Server crashed with {exit}.");
 
         if (profile.AutoRestartOnCrash)
         {
@@ -713,6 +735,135 @@ public sealed class ServerProcessService : IServerProcessService
         }
     }
 
+    public IReadOnlyList<string> ReconnectRunningServers(IEnumerable<ServerProfile> profiles)
+    {
+        var records = _runningServers.Load();
+        var reconnected = new List<string>();
+        foreach (var profile in profiles)
+        {
+            if (!records.TryGetValue(profile.Id, out var record) || _processes.ContainsKey(profile.Id))
+            {
+                continue;
+            }
+
+            var process = TryOpenProcess(record);
+            if (process is null)
+            {
+                _runningServers.Remove(profile.Id);
+                AppendActivity(profile, "The server stopped while the manager was closed.");
+                continue;
+            }
+
+            var managed = new ManagedServerProcess(process, profile) { Reconnected = true };
+            _processes[profile.Id] = managed;
+            ResetPlayers(profile, MinecraftOutputParser.ReadMaxPlayers(profile.ServerRootFolder));
+
+            // The console pipes ended with the previous manager; follow the server's own log file instead.
+            var logFile = Path.Combine(ServerFolderInspector.GetServerDirectory(profile), "logs", "latest.log");
+            managed.Tailer = new LogFileTailer(logFile, line => AppendProcessOutput(profile, "log", line));
+
+            process.EnableRaisingEvents = true;
+            process.Exited += async (_, _) => await OnProcessExitedAsync(profile, managed);
+
+            SetState(profile, ServerStatus.Online, $"Online (PID {process.Id})", process.Id, startedAt: record.StartedAt);
+            AppendActivity(profile, $"Reconnected to the running server (PID {process.Id}).");
+            reconnected.Add(profile.ServerName);
+            _ = RefreshPlayersAsync(profile, CancellationToken.None);
+
+            if (process.HasExited)
+            {
+                // Exited between opening and subscribing; Exited may not fire for it.
+                _ = OnProcessExitedAsync(profile, managed);
+            }
+        }
+
+        return reconnected;
+    }
+
+    private Process? TryOpenProcess(RunningServerRecord record)
+    {
+        try
+        {
+            var process = Process.GetProcessById(record.ProcessId);
+            // A matching start time means it is still the same process, not a reused PID.
+            if (!process.HasExited &&
+                Math.Abs((process.StartTime.ToUniversalTime() - record.ProcessStartTimeUtc).TotalSeconds) < 2)
+            {
+                return process;
+            }
+
+            process.Dispose();
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            _logger.LogDebug(ex, "Process {ProcessId} is no longer running", record.ProcessId);
+        }
+
+        return null;
+    }
+
+    private void RememberRunning(ServerProfile profile, Process process)
+    {
+        try
+        {
+            _runningServers.Set(profile.Id, new RunningServerRecord(process.Id, process.StartTime.ToUniversalTime(), DateTimeOffset.UtcNow));
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            _logger.LogWarning(ex, "Could not record the process of {ServerName}; it cannot be reconnected after a restart", profile.ServerName);
+        }
+    }
+
+    private static int? TryGetExitCode(Process process)
+    {
+        try
+        {
+            return process.ExitCode;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Makes sure RCON is on and matches the profile, so the manager can still send commands to the server
+    /// after the manager itself restarts (the console pipe does not survive that).
+    /// </summary>
+    private async Task EnsureRconAsync(ServerProfile profile, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var properties = ServerFolderInspector.ReadProperties(ServerFolderInspector.GetServerDirectory(profile));
+            if (profile.Rcon.Enabled &&
+                properties.TryGetValue("enable-rcon", out var enabled) && enabled.Equals("true", StringComparison.OrdinalIgnoreCase) &&
+                properties.TryGetValue("rcon.password", out var password) && password == profile.Rcon.Password &&
+                properties.TryGetValue("rcon.port", out var port) && port == profile.Rcon.Port.ToString())
+            {
+                return;
+            }
+
+            var wasEnabled = profile.Rcon.Enabled;
+            if (!wasEnabled && ServerFolderInspector.ImportRcon(profile, properties))
+            {
+                AppendActivity(profile, "Using the RCON settings from server.properties.");
+            }
+            else
+            {
+                ServerFolderInspector.EnableRcon(profile, await _profileRepository.GetAllAsync(cancellationToken));
+                AppendActivity(profile, wasEnabled
+                    ? "RCON settings were missing from server.properties and have been restored."
+                    : "RCON turned on, so the manager can reconnect to this server after the manager restarts.");
+            }
+
+            await _profileRepository.SaveAsync(profile, cancellationToken);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _logger.LogWarning(ex, "Could not set up RCON for {ServerName}", profile.ServerName);
+        }
+    }
+
     private sealed class ManagedServerProcess
     {
         public ManagedServerProcess(Process process, ServerProfile profile)
@@ -725,5 +876,10 @@ public sealed class ServerProcessService : IServerProcessService
         public ServerProfile Profile { get; }
         public bool ExpectedStop { get; set; }
         public TaskCompletionSource? PendingPlayerList { get; set; }
+
+        /// <summary>Started by an earlier run of the manager: no console pipes, commands go over RCON.</summary>
+        public bool Reconnected { get; init; }
+
+        public LogFileTailer? Tailer { get; set; }
     }
 }

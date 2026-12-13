@@ -26,6 +26,9 @@ public sealed class ServerProfile
     public RestartSchedule RestartSchedule { get; set; } = new();
     public AdminMessageSettings AdminMessages { get; set; } = new();
     public InstalledModpackVersion? InstalledModpack { get; set; }
+
+    /// <summary>The user hid the dashboard setup checklist for this server.</summary>
+    public bool SetupChecklistDismissed { get; set; }
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
     public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
 }

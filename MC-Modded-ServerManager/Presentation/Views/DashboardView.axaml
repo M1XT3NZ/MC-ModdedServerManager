@@ -2,14 +2,54 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:conv="using:MC_Modded_ServerManager.Presentation.Converters"
              x:Class="MC_Modded_ServerManager.Presentation.Views.DashboardView">
-    <Grid RowDefinitions="Auto,*" ColumnDefinitions="*,16,320" Margin="0,0,0,20">
+    <Grid RowDefinitions="Auto,Auto,*" ColumnDefinitions="*,16,320" Margin="0,0,0,20">
+
+        <!-- Setup checklist: shown until the server is ready to run -->
+        <Border Grid.ColumnSpan="3" Classes="card" IsVisible="{Binding ShowSetupChecklist}" BorderBrush="#2A4A5E" Padding="20,16">
+            <DockPanel>
+                <Grid DockPanel.Dock="Top" ColumnDefinitions="*,Auto" Margin="0,0,0,10">
+                    <StackPanel>
+                        <TextBlock Text="Finish setting up this server" Classes="section-title" />
+                        <TextBlock Text="Work through these and the server is ready to start." Classes="muted" FontSize="12" />
+                    </StackPanel>
+                    <Button Grid.Column="1" Content="Hide" Command="{Binding DismissSetupCommand}" VerticalAlignment="Top" />
+                </Grid>
+                <ItemsControl ItemsSource="{Binding SetupSteps}">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <Border BorderBrush="{StaticResource BorderBrush}" BorderThickness="0,1,0,0" Padding="0,10">
+                                <Grid ColumnDefinitions="Auto,12,*,Auto">
+                                    <Border Width="22" Height="22" CornerRadius="11" VerticalAlignment="Center"
+                                            Background="{StaticResource AccentAltBrush}" IsVisible="{Binding IsDone}">
+                                        <PathIcon Data="M9,16.17L4.83,12L3.41,13.41L9,19L21,7L19.59,5.59L9,16.17Z" Width="12" Height="12" Foreground="#0E1117" />
+                                    </Border>
+                                    <Border Width="22" Height="22" CornerRadius="11" VerticalAlignment="Center"
+                                            BorderBrush="{StaticResource TextTertiaryBrush}" BorderThickness="2" IsVisible="{Binding !IsDone}" />
+                                    <StackPanel Grid.Column="2" VerticalAlignment="Center">
+                                        <StackPanel Orientation="Horizontal" Spacing="8">
+                                            <TextBlock Text="{Binding Title}" FontWeight="SemiBold" />
+                                            <TextBlock Text="optional" Classes="caption" VerticalAlignment="Center" IsVisible="{Binding IsOptional}" />
+                                        </StackPanel>
+                                        <TextBlock Text="{Binding Detail}" Classes="muted" FontSize="12" />
+                                    </StackPanel>
+                                    <Button Grid.Column="3" Classes="accent" Content="{Binding ActionText}" Command="{Binding Command}"
+                                            CommandParameter="{Binding CommandParameter}" IsVisible="{Binding ShowAction}" VerticalAlignment="Center" />
+                                </Grid>
+                            </Border>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+            </DockPanel>
+        </Border>
 
         <!-- Stat tiles -->
-        <UniformGrid Grid.ColumnSpan="3" Columns="4" Margin="0,0,0,16">
+        <UniformGrid Grid.Row="1" Grid.ColumnSpan="3" Columns="4" Margin="0,0,0,16">
             <Border Classes="tile" Margin="0,0,12,0">
                 <StackPanel>
                     <TextBlock Text="PLAYERS" Classes="caption" />
                     <TextBlock Text="{Binding SelectedRuntimeState.PlayerSummary, TargetNullValue=Unknown}" Classes="tile-value" />
+                    <TextBlock Text="{Binding PlayersText}" Classes="muted" FontSize="12" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"
+                               ToolTip.Tip="{Binding PlayersText}" />
                 </StackPanel>
             </Border>
             <Border Classes="tile" Margin="0,0,12,0">
@@ -25,8 +65,8 @@
             <Border Classes="tile" Margin="0,0,12,0">
                 <StackPanel>
                     <TextBlock Text="MODPACK" Classes="caption" />
-                    <TextBlock Text="{Binding SelectedProfile.InstalledModpack.Name, TargetNullValue=Not installed}" Classes="tile-value" />
-                    <TextBlock Text="{Binding SelectedProfile.InstalledModpack.Version, StringFormat=Version {0}, TargetNullValue=No version installed}" Classes="muted" FontSize="12" />
+                    <TextBlock Text="{Binding SelectedProfile.InstalledModpack.Name, TargetNullValue=Not installed, FallbackValue=Not installed}" Classes="tile-value" />
+                    <TextBlock Text="{Binding SelectedProfile.InstalledModpack.Version, StringFormat=Version {0}, TargetNullValue=No version installed, FallbackValue=No version installed}" Classes="muted" FontSize="12" />
                 </StackPanel>
             </Border>
             <Border Classes="tile">
@@ -39,12 +79,12 @@
         </UniformGrid>
 
         <!-- Console -->
-        <Border Grid.Row="1" Grid.Column="0" Classes="card" Margin="0" Padding="0">
+        <Border Grid.Row="2" Grid.Column="0" Classes="card" Margin="0" Padding="0">
             <DockPanel>
                 <Grid DockPanel.Dock="Top" ColumnDefinitions="*,Auto" Margin="20,16,16,12">
                     <StackPanel>
                         <TextBlock Text="Console" Classes="section-title" />
-                        <TextBlock Text="Live server output. Commands go over RCON when enabled, otherwise to the server console." Classes="muted" FontSize="12" />
+                        <TextBlock Text="Live server output. Enter sends a command; Up and Down recall earlier ones." Classes="muted" FontSize="12" />
                     </StackPanel>
                     <Button Grid.Column="1" Content="Full logs" Command="{Binding ShowLogsCommand}" VerticalAlignment="Top" />
                 </Grid>
@@ -52,7 +92,7 @@
                 <Border DockPanel.Dock="Bottom" BorderBrush="{StaticResource BorderBrush}" BorderThickness="0,1,0,0" Padding="16,12">
                     <StackPanel Spacing="8">
                         <Grid Classes="input-row" ColumnDefinitions="*,Auto">
-                            <TextBox Classes="mono" Text="{Binding ConsoleCommandText}" PlaceholderText="Command, e.g. list or whitelist add Steve" />
+                            <TextBox x:Name="CommandBox" Classes="mono" Text="{Binding ConsoleCommandText}" PlaceholderText="Command, e.g. list or whitelist add Steve" />
                             <Button Grid.Column="1" Command="{Binding SendConsoleCommandCommand}" IsDefault="False">
                                 <StackPanel>
                                     <PathIcon Data="{StaticResource IconSend}" />
@@ -61,7 +101,7 @@
                             </Button>
                         </Grid>
                         <Grid Classes="input-row" ColumnDefinitions="*,Auto">
-                            <TextBox Text="{Binding BroadcastMessageText}" PlaceholderText="Broadcast a message to all players" />
+                            <TextBox x:Name="BroadcastBox" Text="{Binding BroadcastMessageText}" PlaceholderText="Broadcast a message to all players" />
                             <Button Grid.Column="1" Command="{Binding SendBroadcastCommand}">
                                 <StackPanel>
                                     <PathIcon Data="{StaticResource IconBroadcast}" />
@@ -95,7 +135,7 @@
         </Border>
 
         <!-- Right column -->
-        <DockPanel Grid.Row="1" Grid.Column="2">
+        <DockPanel Grid.Row="2" Grid.Column="2">
             <Border DockPanel.Dock="Top" Classes="card">
                 <StackPanel>
                     <TextBlock Text="Quick actions" Classes="section-title" Margin="0,0,0,12" />

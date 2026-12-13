@@ -21,6 +21,8 @@ public sealed class ModpackUpdateService : IModpackUpdateService
     private readonly AppDataPaths _paths;
     private readonly ILogger<ModpackUpdateService> _logger;
 
+    private readonly INotificationService _notifications;
+
     public ModpackUpdateService(
         ICurseForgeService curseForgeService,
         ISettingsService settingsService,
@@ -28,9 +30,11 @@ public sealed class ModpackUpdateService : IModpackUpdateService
         IServerProcessService serverProcessService,
         IServerProfileRepository profileRepository,
         IModLoaderInstallerService modLoaderInstaller,
+        INotificationService notifications,
         AppDataPaths paths,
         ILogger<ModpackUpdateService> logger)
     {
+        _notifications = notifications;
         _curseForgeService = curseForgeService;
         _settingsService = settingsService;
         _backupService = backupService;
@@ -119,6 +123,28 @@ public sealed class ModpackUpdateService : IModpackUpdateService
         IProgress<OperationProgress>? progress,
         CancellationToken cancellationToken)
     {
+        var firstInstall = profile.InstalledModpack is null;
+        var result = await UpdateServerCoreAsync(profile, request, progress, cancellationToken);
+        if (result.Success && result.Value?.InstalledVersion is { } installed)
+        {
+            _notifications.Notify(NotificationKind.Update, firstInstall
+                ? $"📦 **{profile.ServerName}**: installed {installed.Name} {installed.Version}."
+                : $"📦 **{profile.ServerName}** updated to {installed.Name} {installed.Version}.");
+        }
+        else if (!result.Success)
+        {
+            _notifications.Notify(NotificationKind.Update, $"⚠️ **{profile.ServerName}**: modpack update failed. {result.Message}");
+        }
+
+        return result;
+    }
+
+    private async Task<OperationResult<ModpackUpdateResult>> UpdateServerCoreAsync(
+        ServerProfile profile,
+        ModpackUpdateRequest request,
+        IProgress<OperationProgress>? progress,
+        CancellationToken cancellationToken)
+    {
         if (!profile.CurseForge.Enabled)
         {
             return OperationResult<ModpackUpdateResult>.Fail("CurseForge integration is disabled for this profile.");
@@ -135,6 +161,17 @@ public sealed class ModpackUpdateService : IModpackUpdateService
         if (string.IsNullOrWhiteSpace(apiKey))
         {
             return OperationResult<ModpackUpdateResult>.Fail("CurseForge API key is missing. Add it in Settings.");
+        }
+
+        // Checked before stopping the server, so a full disk never leaves it offline for nothing.
+        // Server packs unpack to a few GB at most; the staging copy and the server folder both need room.
+        foreach (var (folder, purpose) in new[] { (_paths.Temp, "the update download"), (profile.ServerRootFolder, "the updated server files") })
+        {
+            var space = DiskSpace.Require(folder, 3 * DiskSpace.Gigabyte, purpose);
+            if (!space.Success)
+            {
+                return OperationResult<ModpackUpdateResult>.Fail(space.Message);
+            }
         }
 
         var runtime = _serverProcessService.GetRuntimeState(profile);
@@ -720,10 +757,27 @@ public sealed class ModpackUpdateService : IModpackUpdateService
         return null;
     }
 
+    private const int RollbacksToKeep = 5;
+
+    /// <summary>A new rollback folder in app data (not the server folder); keeps the newest few per profile.</summary>
     private string CreateRollbackFolder(ServerProfile profile)
     {
-        var rollback = Path.Combine(profile.ServerRootFolder, "update-rollbacks", DateTime.Now.ToString("yyyy-MM-dd_HH-mm-ss"));
+        var profileRollbacks = Path.Combine(_paths.Rollbacks, profile.Id.ToString("N"));
+        var rollback = Path.Combine(profileRollbacks, DateTime.Now.ToString("yyyy-MM-dd_HH-mm-ss"));
         Directory.CreateDirectory(rollback);
+
+        foreach (var old in Directory.GetDirectories(profileRollbacks).OrderByDescending(Path.GetFileName, StringComparer.Ordinal).Skip(RollbacksToKeep))
+        {
+            try
+            {
+                Directory.Delete(old, recursive: true);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _logger.LogDebug(ex, "Could not delete old rollback {Folder}", old);
+            }
+        }
+
         return rollback;
     }
 

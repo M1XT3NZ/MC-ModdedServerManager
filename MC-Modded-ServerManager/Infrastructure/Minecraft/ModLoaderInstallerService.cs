@@ -5,6 +5,7 @@ using System.Text.Json;
 using System.Xml.Linq;
 using MC_Modded_ServerManager.Core.Interfaces;
 using MC_Modded_ServerManager.Core.Models;
+using MC_Modded_ServerManager.Infrastructure.Storage;
 using Microsoft.Extensions.Logging;
 
 namespace MC_Modded_ServerManager.Infrastructure.Minecraft;
@@ -16,13 +17,16 @@ public sealed class ModLoaderInstallerService : IModLoaderInstallerService
 
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly IJavaRuntimeService _javaRuntimeService;
+    private readonly AppDataPaths _paths;
     private readonly ILogger<ModLoaderInstallerService> _logger;
 
     public ModLoaderInstallerService(
         IHttpClientFactory httpClientFactory,
         IJavaRuntimeService javaRuntimeService,
+        AppDataPaths paths,
         ILogger<ModLoaderInstallerService> logger)
     {
+        _paths = paths;
         _httpClientFactory = httpClientFactory;
         _javaRuntimeService = javaRuntimeService;
         _logger = logger;
@@ -199,7 +203,7 @@ public sealed class ModLoaderInstallerService : IModLoaderInstallerService
         }
 
         var installerUrl = $"https://maven.quiltmc.org/repository/release/org/quiltmc/quilt-installer/{installerVersion}/quilt-installer-{installerVersion}.jar";
-        var installerPath = Path.Combine(Path.GetTempPath(), $"quilt-installer-{Guid.NewGuid():N}.jar");
+        var installerPath = Path.Combine(_paths.Temp, $"quilt-installer-{Guid.NewGuid():N}.jar");
         await DownloadAsync(installerUrl, installerPath, cancellationToken);
         try
         {

@@ -16,11 +16,20 @@
                         <TextBlock Text="Defaults for new servers" Classes="section-title" />
                         <TextBlock Text="Used when you create a server profile." Classes="section-hint" />
                         <TextBlock Text="Server folder" Classes="field-label" />
-                        <TextBox Text="{Binding Settings.DefaultServerDirectory}" />
+                        <Grid Classes="input-row" ColumnDefinitions="*,Auto" Margin="0,0,0,12">
+                            <TextBox Text="{Binding Settings.DefaultServerDirectory}" PlaceholderText="Default: the app's servers folder" />
+                            <Button Grid.Column="1" Content="Browse…" Command="{Binding BrowseFolderCommand}" CommandParameter="DefaultServerDirectory" />
+                        </Grid>
                         <TextBlock Text="Backup folder" Classes="field-label" />
-                        <TextBox Text="{Binding Settings.DefaultBackupDirectory}" />
+                        <Grid Classes="input-row" ColumnDefinitions="*,Auto" Margin="0,0,0,12">
+                            <TextBox Text="{Binding Settings.DefaultBackupDirectory}" PlaceholderText="Default: the app's backups folder" />
+                            <Button Grid.Column="1" Content="Browse…" Command="{Binding BrowseFolderCommand}" CommandParameter="DefaultBackupDirectory" />
+                        </Grid>
                         <TextBlock Text="Java executable" Classes="field-label" />
-                        <TextBox Text="{Binding Settings.DefaultJavaPath}" PlaceholderText="java" />
+                        <Grid Classes="input-row" ColumnDefinitions="*,Auto" Margin="0,0,0,12">
+                            <TextBox Text="{Binding Settings.DefaultJavaPath}" PlaceholderText="java" />
+                            <Button Grid.Column="1" Content="Browse…" Command="{Binding BrowseFileCommand}" CommandParameter="DefaultJava" />
+                        </Grid>
                     </StackPanel>
                 </Border>
 
@@ -31,6 +40,12 @@
                         <CheckBox Content="Ask before destructive actions (kill, update)" IsChecked="{Binding Settings.ConfirmBeforeDestructiveOperations}" />
                         <CheckBox Content="Minimize to the system tray" IsChecked="{Binding Settings.MinimizeToTray}" />
                         <CheckBox Content="Start with Windows" IsChecked="{Binding Settings.StartWithWindows}" />
+                        <CheckBox IsChecked="{Binding Settings.DedicatedServerMachine}">
+                            <StackPanel>
+                                <TextBlock Text="This PC is a dedicated server" />
+                                <TextBlock Text="Memory suggestions for new servers use most of the RAM instead of half." Classes="muted" FontSize="12" />
+                            </StackPanel>
+                        </CheckBox>
                         <Grid ColumnDefinitions="*,16,*" Margin="0,8,0,0">
                             <StackPanel>
                                 <TextBlock Text="Keep logs for (days)" Classes="field-label" />
@@ -47,12 +62,37 @@
                 <Border Classes="card">
                     <StackPanel>
                         <TextBlock Text="CurseForge API key" Classes="section-title" />
-                        <TextBlock Text="Needed for modpack updates. Stored for the current Windows user with DPAPI; it is never shown again after saving." Classes="section-hint" />
+                        <TextBlock Text="Needed to download modpacks. Stored for the current Windows user with DPAPI; it is never shown again after saving." Classes="section-hint" />
+                        <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,-6,0,12">
+                            <Ellipse Classes="dot" Fill="{StaticResource AccentAltBrush}" IsVisible="{Binding HasCurseForgeApiKey}" />
+                            <Ellipse Classes="dot" Fill="{StaticResource WarningBrush}" IsVisible="{Binding !HasCurseForgeApiKey}" />
+                            <TextBlock Text="A key is saved." IsVisible="{Binding HasCurseForgeApiKey}" />
+                            <TextBlock Text="No key saved yet." IsVisible="{Binding !HasCurseForgeApiKey}" />
+                            <HyperlinkButton Content="Get a free key" NavigateUri="https://console.curseforge.com/" Padding="0" Margin="8,0,0,0" />
+                        </StackPanel>
                         <Grid Classes="input-row" ColumnDefinitions="*,Auto">
                             <TextBox Text="{Binding CurseForgeApiKeyInput}" PasswordChar="•" PlaceholderText="Paste a new key to replace the saved one" />
                             <Button Grid.Column="1" Content="Save Key" Classes="accent" Command="{Binding SaveApiKeyCommand}" />
                         </Grid>
                         <Button Content="Test Connection" Command="{Binding TestCurseForgeCommand}" Margin="0,12,0,0" />
+                    </StackPanel>
+                </Border>
+
+                <Border Classes="card">
+                    <StackPanel>
+                        <TextBlock Text="Discord notifications" Classes="section-title" />
+                        <TextBlock Text="Posts server events to a Discord channel, so you know what happened without signing in to this PC. In Discord: Channel settings → Integrations → Webhooks → New Webhook → Copy Webhook URL." Classes="section-hint" />
+                        <TextBlock Text="Webhook URL" Classes="field-label" />
+                        <Grid Classes="input-row" ColumnDefinitions="*,Auto" Margin="0,0,0,12">
+                            <TextBox Text="{Binding Settings.DiscordWebhookUrl}" PlaceholderText="https://discord.com/api/webhooks/…" />
+                            <Button Grid.Column="1" Content="Send Test" Command="{Binding TestDiscordCommand}" />
+                        </Grid>
+                        <TextBlock Text="Send a message when" Classes="field-label" />
+                        <CheckBox Content="A server starts, stops or restarts" IsChecked="{Binding Settings.DiscordNotifyStatus}" />
+                        <CheckBox Content="A server crashes" IsChecked="{Binding Settings.DiscordNotifyCrashes}" />
+                        <CheckBox Content="A player joins or leaves" IsChecked="{Binding Settings.DiscordNotifyPlayers}" />
+                        <CheckBox Content="A modpack is installed or updated, or an update fails" IsChecked="{Binding Settings.DiscordNotifyUpdates}" />
+                        <CheckBox Content="A backup fails" IsChecked="{Binding Settings.DiscordNotifyBackups}" />
                     </StackPanel>
                 </Border>
             </StackPanel>

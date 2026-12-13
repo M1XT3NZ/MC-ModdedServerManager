@@ -6,20 +6,26 @@ The app targets `.NET 10`, uses Avalonia 12 with the Fluent theme (dark), MVVM w
 
 ## Features
 
+- Guided setup: install a CurseForge modpack, adopt an existing server folder, or start empty
+- Dashboard setup checklist (API key, install, launch files, EULA, RCON, Windows Firewall) with one-click fixes
+- Servers keep running when the manager closes; it reconnects to them on the next start
 - Multiple server profiles
 - Start, stop, restart, and force-kill Minecraft server processes
 - Graceful shutdown with `say`, `save-all`, and `stop`
 - Live stdout/stderr log capture
 - RCON command support with stdin fallback
 - Scheduled restarts with countdown warnings
-- Manual and automatic zip backups
+- Manual and automatic zip backups, optionally copied to a second drive or network share
 - Backup retention by count and age
+- Free disk space checked before backups and modpack updates
 - Backup restore from the UI
 - CurseForge modpack update checks and staged updates
 - Automatic server pack resolution, with a manifest-driven fallback for client-only packs
 - Automatic modloader server install (Forge, NeoForge, Fabric, Quilt) for packs without a ready-to-run server
 - Client-only mods skipped when building a server from a client pack
-- Live player count on the dashboard and in admin messages
+- Live player count and names on the dashboard and in admin messages
+- Console with Enter-to-send and command history (Up/Down)
+- Log filtering by kind (problems, players, activity) and text
 - Automatic Java runtime selection and download (Eclipse Temurin) based on the Minecraft version
 - Startup script detection (`startserver.bat`, `run.bat`, ...) for server packs
 - Protected world/admin files during updates
@@ -27,6 +33,7 @@ The app targets `.NET 10`, uses Avalonia 12 with the Fluent theme (dark), MVVM w
 - Manual and random admin broadcasts
 - DPAPI-protected CurseForge API key storage
 - Minimize to tray, Start with Windows, and per-profile auto-start
+- Discord webhook notifications (start/stop, crashes, players, updates, failed backups)
 
 ## Requirements
 
@@ -52,25 +59,48 @@ Application data is stored under:
 ├── backups           default backup location
 ├── java-runtimes     Java runtimes downloaded by the manager
 ├── manual-downloads  manually downloaded CurseForge files
+├── rollbacks         files replaced by modpack updates (newest 5 per server)
 ├── logs              application logs
-└── temp              update staging
+└── temp              update staging and installer downloads
 ```
 
-Older versions stored data under `%LOCALAPPDATA%\ModdedMinecraftServerManager`. On first start, the manager copies the database, backups, Java runtimes and manual downloads to the new location (logs are not copied). Files that already exist are skipped, and if anything fails the copy is retried on the next start; failures are written to the application log.
+Only these live outside it:
+
+- Server folders you choose yourself (**Use an existing server folder**, or a different default server folder in **App Settings**). Each server's own files, such as `eula.txt`, `server.properties` and Forge's `user_jvm_args.txt`, are always in its server folder.
+- The **Start with Windows** entry, which Windows reads from the registry (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`).
+
+Older versions stored data under `%LOCALAPPDATA%\ModdedMinecraftServerManager`. On first start, the manager copies the database, backups, Java runtimes and manual downloads to the new location (logs are not copied). Files that already exist are skipped, and if anything fails the copy is retried on the next start; failures are written to the application log. Once the copy is complete, the old folder is renamed to `ModdedMinecraftServerManager.migrated`, so deleting the new folder gives a genuinely fresh start instead of re-importing old profiles. Delete the `.migrated` folder once you no longer need it.
 
 On first launch, the manager shows a one-time notice about the [Minecraft EULA](https://aka.ms/MinecraftEULA). Installs and updates write `eula=true` to `eula.txt`; by running servers with this app you agree to the EULA.
 
-## Create a Server Profile
+## Create a Server
 
-1. Select **+** next to **Servers** in the sidebar.
-2. Enter a server name. The server folder is created under the default server directory (set in **Settings**) and a backup folder under the backups directory. If another profile already uses that folder, a suffix such as ` (2)` is added to the name and folders.
-3. Open **Server Settings** and adjust as needed:
-   - Working directory
-   - Java executable path
-   - Server jar path or startup script path
-   - Memory values such as `4G` and `8G`
-4. Configure RCON if the server supports it.
-5. Select **Save Changes**.
+On first launch the manager shows a welcome screen. Later, select **+** next to **Servers** in the sidebar to open the same page. Pick a card, and its details form opens right there on the page:
+
+- **Install a CurseForge modpack**: paste the modpack link, slug or project ID. The server is named after the pack, and the server pack and modloader are installed straight away. The first time, the form also asks for your CurseForge API key.
+- **Use an existing server folder**: browse to a folder you already have. Files stay where they are. The startup script or server jar is detected, and RCON settings are copied from `server.properties` if RCON is enabled there.
+- **Start empty**: creates a folder under the default server directory. Put your server files there, then use **Detect** in **Server Settings**.
+
+New servers get their own folder and backup folder; if a name is taken, a suffix such as ` (2)` is added. Memory defaults to half of the PC's RAM, between 4 and 12 GB. With **Start the server when setup finishes** checked, the server starts once it has launch files.
+
+### Setup checklist
+
+Until a server is ready, the dashboard lists what is missing, each with a button to fix it:
+
+| Step | Fix |
+| --- | --- |
+| CurseForge API key (modpack servers) | Opens **App Settings** |
+| Install the modpack | Installs it now |
+| Server launch files | **Detect** finds a startup script or server jar in the server folder |
+| Minecraft EULA | Writes `eula=true` after you confirm |
+| Remote console (RCON), optional | Enables RCON in `server.properties` with a random password and a free port, and fills in the profile. Also done automatically at every start (see [Closing the Manager](#closing-the-manager)) |
+| Windows Firewall, optional | Adds an inbound TCP rule for the server's port (`server-port`, default 25565). Shows the Windows admin prompt |
+
+**Hide** dismisses the checklist for that server; it comes back if you press **Start** while something required is missing. **Start** also offers to accept the EULA if needed, instead of letting the server stop right away.
+
+### Server Settings
+
+Every path field has a **Browse…** button. Jar and script paths inside the server folder are stored relative to it. Select **Save Changes** after editing.
 
 The start command uses either:
 
@@ -97,9 +127,11 @@ If no Minecraft version is set, the requirement is read from the startup script 
 
 ## Add a CurseForge API Key
 
-1. Open **Settings**.
+Get a free key from the [CurseForge console](https://console.curseforge.com/). Enter it when you create your first modpack server, or:
+
+1. Open **App Settings**.
 2. Paste the CurseForge API key.
-3. Select **Save API Key**.
+3. Select **Save Key**.
 
 The key is stored using Windows DPAPI for the current Windows user. It is not hardcoded and is not written to source files.
 
@@ -203,15 +235,19 @@ servername_yyyy-MM-dd_HH-mm-ss.zip
 
 Restore requires confirmation and overwrites files contained in the selected backup.
 
+**Also copy each backup to** (in **Backups**) puts a second copy on another drive or a network share such as `\\nas\backups`, in a subfolder named after the server. The copy is written under a temporary name and renamed when complete, and the same retention rules apply there. If the copy fails, the backup itself is kept and the failure is reported (and sent to Discord when enabled).
+
+Before a backup, the manager checks for free space on the backup drive (about the size of the last backup, plus some room). Before a modpack update it needs about 3 GB free on the server drive and in the app's temp folder; this is checked before the server is stopped.
+
 ## Rollback Behavior
 
 Before a modpack update overwrites or removes a file, the previous file is copied to:
 
 ```text
-server-root\update-rollbacks\yyyy-MM-dd_HH-mm-ss
+%APPDATA%\ModdedMinecraftServerManager\rollbacks\{profile id}\yyyy-MM-dd_HH-mm-ss
 ```
 
-If an update fails during apply, the manager attempts to copy files from that rollback folder back into the server root.
+If an update fails during apply, the manager attempts to copy files from that rollback folder back into the server root. The newest 5 rollbacks per server are kept. Older versions put rollbacks in `update-rollbacks` inside the server folder; those can be deleted.
 
 ## Tray and Startup
 
@@ -222,10 +258,32 @@ In **Settings**:
 
 Profiles with **Auto-start** enabled are started when the manager opens.
 
+**This PC is a dedicated server** (in **App Settings**) changes the memory suggested for new servers from half the RAM (up to 12 GB) to all but 4 GB (up to 24 GB).
+
+## Closing the Manager
+
+Closing the manager does not stop your servers. Their process IDs are saved in `data\running-servers.json`, together with each process's start time, so a PID that Windows has since reused for another program is never mistaken for a server. On the next start the manager reconnects to every server that is still running:
+
+- Uptime continues from the original start.
+- Console output comes from the server's `logs\latest.log`, because the console pipe ends when the manager closes. Lines written while the manager was closed are not shown.
+- Commands, player lists and graceful stops go over RCON. That is why RCON is turned on automatically when a server starts (or restored, if a modpack update replaced `server.properties`). If you turn RCON off for a server, it is turned on again at its next start.
+- Auto-start skips servers that are already running.
+
+Servers that stopped while the manager was closed are shown as offline, with a note in the log. The manager can't tell whether they stopped cleanly or crashed, so **Restart on crash** does not apply to them.
+
+**Signing out of Windows still stops the servers:** Windows ends every program in your session when you sign out. On a server reached over Remote Desktop, close the Remote Desktop window (disconnect) instead of signing out.
+
+## Discord Notifications
+
+In **App Settings → Discord notifications**, paste a channel webhook URL (in Discord: **Channel settings → Integrations → Webhooks → New Webhook → Copy Webhook URL**), choose the events, and use **Send Test**. **Save Settings** to turn them on.
+
+Events: a server starts, stops or restarts; a server crashes; a player joins or leaves (off by default); a modpack is installed or updated, or an update fails; a backup fails. Reconnecting after the manager restarts is not reported as a start. Messages are queued and sent in the background, so a slow or unreachable Discord never delays a server.
+
 ## Project Layout
 
 - `App/` – `Program.cs` (entry point: builds the host, migrates old data, starts Avalonia), `App.axaml` (theme, colors, style classes), `MainWindow.axaml`
-- `Presentation/Views/` – one `.axaml` view per sidebar page, plus the new-profile dialog
+- `Presentation/Views/` – one `.axaml` view per sidebar page, and the welcome / add-a-server page
+- `Infrastructure/Minecraft/ServerFolderInspector.cs` – launch file detection, `server.properties`/`eula.txt` handling, memory recommendation
 - `Presentation/Converters/` – status colors, log colors, byte sizes, page switching
 - `Presentation/Dialogs/` – themed message/confirmation dialogs (`DialogService`)
 - `Presentation/ViewModels/MainViewModel.cs` – the single view model all views bind to
@@ -250,7 +308,6 @@ Icons are `StreamGeometry` resources (`IconPlay`, `IconStop`, …) used with `Pa
 
 ## Future Features
 
-- Discord webhook notifications
 - Web dashboard
 - Remote agent for Linux servers
 - Multiple machine/server-node support

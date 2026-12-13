@@ -31,6 +31,15 @@ public partial class MainWindow : Window
         Closed += (_, _) => _tray?.Dispose();
     }
 
+    // Clicking a page or server in the sidebar leaves the "Add a server" page, even if it was already selected.
+    private void Sidebar_Tapped(object? sender, Avalonia.Input.TappedEventArgs e)
+    {
+        if (DataContext is MainViewModel viewModel)
+        {
+            viewModel.IsAddingServer = false;
+        }
+    }
+
     /// <summary>Set when launched from Windows startup; the window opens minimized (or in the tray).</summary>
     public bool StartMinimized { get; set; }
 }

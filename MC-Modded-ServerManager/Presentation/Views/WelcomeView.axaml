@@ -1,0 +1,168 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="MC_Modded_ServerManager.Presentation.Views.WelcomeView">
+    <UserControl.Styles>
+        <Style Selector="Button.start-card">
+            <Setter Property="HorizontalAlignment" Value="Stretch" />
+            <Setter Property="VerticalAlignment" Value="Stretch" />
+            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+            <Setter Property="VerticalContentAlignment" Value="Top" />
+            <Setter Property="Padding" Value="22,20" />
+            <Setter Property="CornerRadius" Value="10" />
+            <Setter Property="Background" Value="{StaticResource PanelBrush}" />
+            <Setter Property="BorderBrush" Value="{StaticResource BorderBrush}" />
+            <Setter Property="BorderThickness" Value="1" />
+        </Style>
+        <Style Selector="Button.start-card:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+            <Setter Property="Background" Value="{StaticResource PanelAltBrush}" />
+            <Setter Property="BorderBrush" Value="{StaticResource AccentBrush}" />
+        </Style>
+        <Style Selector="Border.icon-badge">
+            <Setter Property="Width" Value="40" />
+            <Setter Property="Height" Value="40" />
+            <Setter Property="CornerRadius" Value="10" />
+            <Setter Property="Background" Value="#14283A" />
+            <Setter Property="HorizontalAlignment" Value="Left" />
+            <Setter Property="Margin" Value="0,0,0,16" />
+        </Style>
+        <Style Selector="Border.icon-badge PathIcon">
+            <Setter Property="Width" Value="18" />
+            <Setter Property="Height" Value="18" />
+            <Setter Property="Foreground" Value="{StaticResource AccentBrush}" />
+        </Style>
+        <Style Selector="Border.step-number">
+            <Setter Property="Width" Value="24" />
+            <Setter Property="Height" Value="24" />
+            <Setter Property="CornerRadius" Value="12" />
+            <Setter Property="Background" Value="{StaticResource PanelAltBrush}" />
+            <Setter Property="VerticalAlignment" Value="Top" />
+        </Style>
+    </UserControl.Styles>
+
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <Panel MaxWidth="920" Margin="0,24,0,32" HorizontalAlignment="Center">
+
+            <!-- ============ Step 1: choose how to set up ============ -->
+            <StackPanel x:Name="ChoiceSection">
+                <Image Source="avares://MC-Modded-ServerManager/Assets/app-icon.png" Width="56" Height="56" HorizontalAlignment="Left" Margin="0,0,0,18" />
+                <TextBlock Text="Set up your first server" FontSize="30" FontWeight="SemiBold" IsVisible="{Binding !HasServers}" />
+                <Grid ColumnDefinitions="*,Auto" IsVisible="{Binding HasServers}">
+                    <TextBlock Text="Add a server" FontSize="30" FontWeight="SemiBold" />
+                    <Button Grid.Column="1" Content="Cancel" Command="{Binding CancelAddServerCommand}" VerticalAlignment="Center" />
+                </Grid>
+                <TextBlock Text="Run modded Minecraft servers with automatic modpack updates, backups, scheduled restarts and crash recovery. Choose where to start:"
+                           Classes="muted" FontSize="15" Margin="0,8,0,28" MaxWidth="680" HorizontalAlignment="Left" />
+
+                <UniformGrid Columns="3" Margin="0,0,0,32">
+                    <Button x:Name="ModpackCard" Classes="start-card" Click="Card_Click" Margin="0,0,12,0">
+                        <StackPanel Orientation="Vertical">
+                            <Border Classes="icon-badge"><PathIcon Data="{StaticResource IconUpdates}" /></Border>
+                            <TextBlock Text="Install a CurseForge modpack" FontSize="16" FontWeight="SemiBold" />
+                            <TextBlock Text="Paste a modpack link. The server pack, modloader and EULA are set up for you."
+                                       Classes="muted" Margin="0,6,0,0" />
+                            <TextBlock Text="Most popular" Foreground="{StaticResource AccentBrush}" FontSize="12" FontWeight="SemiBold" Margin="0,14,0,0" />
+                        </StackPanel>
+                    </Button>
+                    <Button x:Name="ExistingCard" Classes="start-card" Click="Card_Click" Margin="6,0">
+                        <StackPanel Orientation="Vertical">
+                            <Border Classes="icon-badge"><PathIcon Data="{StaticResource IconFolder}" /></Border>
+                            <TextBlock Text="Use an existing server" FontSize="16" FontWeight="SemiBold" />
+                            <TextBlock Text="Point at a server folder you already have. The start script and RCON settings are detected."
+                                       Classes="muted" Margin="0,6,0,0" />
+                        </StackPanel>
+                    </Button>
+                    <Button x:Name="EmptyCard" Classes="start-card" Click="Card_Click" Margin="12,0,0,0">
+                        <StackPanel Orientation="Vertical">
+                            <Border Classes="icon-badge"><PathIcon Data="{StaticResource IconAdd}" /></Border>
+                            <TextBlock Text="Start empty" FontSize="16" FontWeight="SemiBold" />
+                            <TextBlock Text="Create a folder and add your own server jar or start script."
+                                       Classes="muted" Margin="0,6,0,0" />
+                        </StackPanel>
+                    </Button>
+                </UniformGrid>
+
+                <StackPanel IsVisible="{Binding !HasServers}">
+                    <TextBlock Text="HOW IT WORKS" Classes="caption" Margin="0,0,0,14" />
+                    <StackPanel Spacing="14">
+                        <Grid ColumnDefinitions="Auto,14,*">
+                            <Border Classes="step-number"><TextBlock Text="1" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" /></Border>
+                            <StackPanel Grid.Column="2">
+                                <TextBlock Text="Create the server" FontWeight="SemiBold" />
+                                <TextBlock Text="Modpacks need a free CurseForge API key, asked for once." Classes="muted" />
+                            </StackPanel>
+                        </Grid>
+                        <Grid ColumnDefinitions="Auto,14,*">
+                            <Border Classes="step-number"><TextBlock Text="2" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" /></Border>
+                            <StackPanel Grid.Column="2">
+                                <TextBlock Text="Follow the setup checklist" FontWeight="SemiBold" />
+                                <TextBlock Text="The dashboard shows anything still missing, with a button to fix each item." Classes="muted" />
+                            </StackPanel>
+                        </Grid>
+                        <Grid ColumnDefinitions="Auto,14,*">
+                            <Border Classes="step-number"><TextBlock Text="3" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" /></Border>
+                            <StackPanel Grid.Column="2">
+                                <TextBlock Text="Press Start" FontWeight="SemiBold" />
+                                <TextBlock Text="Java is matched to your Minecraft version and downloaded if needed." Classes="muted" />
+                            </StackPanel>
+                        </Grid>
+                    </StackPanel>
+                </StackPanel>
+            </StackPanel>
+
+            <!-- ============ Step 2: the chosen option's details, on the same page ============ -->
+            <StackPanel x:Name="FormSection" IsVisible="False" MaxWidth="600" HorizontalAlignment="Left" Width="600">
+                <HyperlinkButton Content="← All options" Click="Back_Click" Padding="0" Margin="0,0,0,18" />
+                <Border Classes="icon-badge" x:Name="FormBadge"><PathIcon x:Name="FormIcon" Data="{StaticResource IconUpdates}" /></Border>
+                <TextBlock x:Name="FormHeading" FontSize="26" FontWeight="SemiBold" />
+                <TextBlock x:Name="FormHint" Classes="muted" FontSize="14" Margin="0,6,0,24" />
+
+                <TextBlock Text="Server name" Classes="field-label" />
+                <TextBox x:Name="ProfileNameBox" PlaceholderText="e.g. All the Mods 10" TextChanged="Input_Changed" />
+
+                <!-- Modpack -->
+                <StackPanel x:Name="ModpackPanel">
+                    <TextBlock Text="Modpack URL, slug or project ID" Classes="field-label" />
+                    <TextBox x:Name="ModpackBox" PlaceholderText="https://www.curseforge.com/minecraft/modpacks/all-the-mods-10" TextChanged="Input_Changed" />
+                    <StackPanel x:Name="ApiKeyPanel">
+                        <TextBlock Text="CurseForge API key" Classes="field-label" />
+                        <TextBox x:Name="ApiKeyBox" PasswordChar="•" PlaceholderText="Needed once to download modpacks" TextChanged="Input_Changed" />
+                        <HyperlinkButton Content="Get a free key from the CurseForge console" NavigateUri="https://console.curseforge.com/" Padding="0" Margin="0,-6,0,12" FontSize="12" />
+                    </StackPanel>
+                </StackPanel>
+
+                <!-- Existing folder -->
+                <StackPanel x:Name="ExistingPanel">
+                    <TextBlock Text="Server folder" Classes="field-label" />
+                    <Grid Classes="input-row" ColumnDefinitions="*,Auto" Margin="0,0,0,6">
+                        <TextBox x:Name="ExistingFolderBox" PlaceholderText="Folder with your server files" TextChanged="ExistingFolder_Changed" />
+                        <Button Grid.Column="1" Content="Browse…" Click="BrowseButton_Click" />
+                    </Grid>
+                    <TextBlock x:Name="DetectionText" Classes="muted" FontSize="12" Margin="0,0,0,12" />
+                </StackPanel>
+
+                <!-- New folder preview -->
+                <StackPanel x:Name="FolderPreviewPanel">
+                    <TextBlock Text="Server folder" Classes="field-label" />
+                    <Border Classes="pill" CornerRadius="6" Padding="10,8" Margin="0,2,0,12">
+                        <TextBlock x:Name="FolderPreviewText" Classes="mono" />
+                    </Border>
+                </StackPanel>
+
+                <TextBlock Text="Memory" Classes="field-label" />
+                <Grid ColumnDefinitions="160,12,*" Margin="0,0,0,12">
+                    <ComboBox x:Name="MemoryBox" Margin="0" />
+                    <TextBlock Grid.Column="2" x:Name="MemoryHintText" Classes="muted" FontSize="12" VerticalAlignment="Center" />
+                </Grid>
+
+                <CheckBox x:Name="StartWhenReadyBox" Content="Start the server when setup finishes" IsChecked="True" />
+
+                <TextBlock x:Name="ValidationText" Foreground="{StaticResource DangerHoverBrush}" IsVisible="False" Margin="0,4,0,0" />
+
+                <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,20,0,0">
+                    <Button x:Name="CreateButton" Classes="accent" IsDefault="True" Click="CreateButton_Click" />
+                    <Button Content="Back" Click="Back_Click" />
+                </StackPanel>
+            </StackPanel>
+        </Panel>
+    </ScrollViewer>
+</UserControl>

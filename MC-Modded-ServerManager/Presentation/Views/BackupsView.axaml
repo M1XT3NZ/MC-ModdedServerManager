@@ -45,7 +45,19 @@
                         <TextBlock Text="Location" Classes="section-title" />
                         <TextBlock Text="Where backups for this server are written." Classes="section-hint" />
                         <TextBlock Text="Backup folder" Classes="field-label" />
-                        <TextBox Text="{Binding SelectedProfile.Backup.BackupDirectory}" />
+                        <Grid Classes="input-row" ColumnDefinitions="*,Auto,Auto">
+                            <TextBox Text="{Binding SelectedProfile.Backup.BackupDirectory}" />
+                            <Button Grid.Column="1" Content="Browse…" Command="{Binding BrowseFolderCommand}" CommandParameter="BackupDirectory" Margin="0,0,8,0" />
+                            <Button Grid.Column="2" Command="{Binding OpenBackupFolderCommand}" ToolTip.Tip="Open backup folder">
+                                <PathIcon Data="{StaticResource IconFolder}" />
+                            </Button>
+                        </Grid>
+                        <TextBlock Text="Also copy each backup to (optional)" Classes="field-label" Margin="0,12,0,0" />
+                        <Grid Classes="input-row" ColumnDefinitions="*,Auto">
+                            <TextBox Text="{Binding SelectedProfile.Backup.CopyToDirectory}" PlaceholderText="Another drive or a network share, e.g. \\nas\backups" />
+                            <Button Grid.Column="1" Content="Browse…" Command="{Binding BrowseFolderCommand}" CommandParameter="BackupCopyDirectory" />
+                        </Grid>
+                        <TextBlock Text="Keeps a copy if this drive fails. The same retention rules apply there." Classes="muted" FontSize="12" Margin="0,6,0,0" />
                     </StackPanel>
                 </Border>
                 <Border Classes="card">

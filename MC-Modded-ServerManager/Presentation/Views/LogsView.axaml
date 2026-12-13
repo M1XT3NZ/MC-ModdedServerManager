@@ -3,9 +3,10 @@
              xmlns:conv="using:MC_Modded_ServerManager.Presentation.Converters"
              x:Class="MC_Modded_ServerManager.Presentation.Views.LogsView">
     <DockPanel Margin="0,0,0,20">
-        <Grid DockPanel.Dock="Top" ColumnDefinitions="*,Auto" Classes="input-row" Margin="0,0,0,12">
-            <TextBox Text="{Binding LogFilter}" PlaceholderText="Filter by text, source or kind (e.g. error, stdout, Steve)" />
-            <Button Grid.Column="1" Command="{Binding RefreshLogsCommand}">
+        <Grid DockPanel.Dock="Top" ColumnDefinitions="Auto,*,Auto" Classes="input-row" Margin="0,0,0,12">
+            <ComboBox ItemsSource="{Binding LogKindFilters}" SelectedItem="{Binding LogKindFilter}" Width="140" Margin="0,0,8,0" VerticalAlignment="Stretch" />
+            <TextBox Grid.Column="1" Text="{Binding LogFilter}" PlaceholderText="Search text, e.g. Steve or Exception" />
+            <Button Grid.Column="2" Command="{Binding RefreshLogsCommand}">
                 <StackPanel>
                     <PathIcon Data="{StaticResource IconRestart}" />
                     <TextBlock Text="Refresh" />

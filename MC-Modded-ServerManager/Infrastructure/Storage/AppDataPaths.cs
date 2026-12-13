@@ -4,14 +4,17 @@ namespace MC_Modded_ServerManager.Infrastructure.Storage;
 
 public sealed class AppDataPaths
 {
+    /// <summary>%APPDATA%\ModdedMinecraftServerManager: everything the manager stores lives under here.</summary>
+    public static string DefaultRoot { get; } = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+        "ModdedMinecraftServerManager");
+
     public AppDataPaths()
     {
         LegacyRoot = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "ModdedMinecraftServerManager");
-        Root = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-            "ModdedMinecraftServerManager");
+        Root = DefaultRoot;
         Data = Path.Combine(Root, "data");
         Logs = Path.Combine(Root, "logs");
         Temp = Path.Combine(Root, "temp");
@@ -19,6 +22,7 @@ public sealed class AppDataPaths
         Servers = Path.Combine(Root, "servers");
         JavaRuntimes = Path.Combine(Root, "java-runtimes");
         ManualDownloads = Path.Combine(Root, "manual-downloads");
+        Rollbacks = Path.Combine(Root, "rollbacks");
 
         Directory.CreateDirectory(Data);
         Directory.CreateDirectory(Logs);
@@ -27,6 +31,7 @@ public sealed class AppDataPaths
         Directory.CreateDirectory(Servers);
         Directory.CreateDirectory(JavaRuntimes);
         Directory.CreateDirectory(ManualDownloads);
+        Directory.CreateDirectory(Rollbacks);
     }
 
     public string LegacyRoot { get; }
@@ -38,6 +43,9 @@ public sealed class AppDataPaths
     public string Servers { get; }
     public string JavaRuntimes { get; }
     public string ManualDownloads { get; }
+
+    /// <summary>Files replaced or removed by modpack updates, per profile: rollbacks\{profileId}\{timestamp}.</summary>
+    public string Rollbacks { get; }
     public string DatabaseFile => Path.Combine(Data, "manager.db");
 
     public string MigrateLegacyPath(string path)
@@ -70,17 +78,18 @@ public sealed class AppDataPaths
     public IReadOnlyList<string> MigrateLegacyAppData()
     {
         var failures = new List<string>();
-        if (File.Exists(MigrationCompleteMarker) ||
-            !Directory.Exists(LegacyRoot) ||
+        if (!Directory.Exists(LegacyRoot) ||
             string.Equals(GetNormalizedRoot(LegacyRoot), GetNormalizedRoot(Root), StringComparison.OrdinalIgnoreCase))
         {
             return failures;
         }
 
-        // A database without an in-progress marker means this install never needed (or already finished) migration.
-        if (File.Exists(DatabaseFile) && !File.Exists(MigrationInProgressMarker))
+        // Already migrated: retire the old folder so a fresh app data folder never re-imports old profiles.
+        if (File.Exists(MigrationCompleteMarker) ||
+            (File.Exists(DatabaseFile) && !File.Exists(MigrationInProgressMarker)))
         {
             TryWriteMarker(MigrationCompleteMarker, failures);
+            RetireLegacyRoot(failures);
             return failures;
         }
 
@@ -111,9 +120,38 @@ public sealed class AppDataPaths
             {
                 failures.Add($"{MigrationInProgressMarker}: {ex.Message}");
             }
+
+            RetireLegacyRoot(failures);
         }
 
         return failures;
+    }
+
+    /// <summary>
+    /// Renames the old LocalAppData folder to "*.migrated". Kept rather than deleted so nothing is lost,
+    /// but it is no longer found by migration, so deleting the new folder really starts fresh.
+    /// </summary>
+    private void RetireLegacyRoot(List<string> failures)
+    {
+        if (!Directory.Exists(LegacyRoot))
+        {
+            return;
+        }
+
+        var retired = LegacyRoot + ".migrated";
+        try
+        {
+            if (Directory.Exists(retired))
+            {
+                retired += "-" + DateTime.Now.ToString("yyyyMMddHHmmss");
+            }
+
+            Directory.Move(LegacyRoot, retired);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            failures.Add($"{LegacyRoot}: could not rename to {retired}: {ex.Message}");
+        }
     }
 
     private static void CopyDirectoryContents(string source, string destination, List<string> failures)

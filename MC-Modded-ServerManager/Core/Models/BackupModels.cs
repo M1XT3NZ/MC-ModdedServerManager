@@ -10,6 +10,9 @@ public sealed class BackupSettings
     public bool ExcludeLibrariesAndCache { get; set; } = true;
     public int KeepLastBackups { get; set; } = 10;
     public int DeleteBackupsOlderThanDays { get; set; } = 30;
+
+    /// <summary>Second folder (another drive or a network share) that each backup is also copied to; empty = off.</summary>
+    public string CopyToDirectory { get; set; } = string.Empty;
 }
 
 public sealed class BackupEntry

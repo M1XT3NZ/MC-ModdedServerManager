@@ -15,4 +15,18 @@ public sealed class AppSettings
     public string ProtectedCurseForgeApiKey { get; set; } = string.Empty;
     public bool EulaNoticeShown { get; set; }
     public bool LegacyServerDirectoryMigrated { get; set; }
+
+    /// <summary>The unused "New Server" profile that older versions created on first start has been checked for removal.</summary>
+    public bool LegacyPlaceholderProfileChecked { get; set; }
+
+    /// <summary>The PC only runs servers, so memory suggestions can use most of the RAM.</summary>
+    public bool DedicatedServerMachine { get; set; }
+
+    /// <summary>Discord channel webhook; empty turns notifications off.</summary>
+    public string DiscordWebhookUrl { get; set; } = string.Empty;
+    public bool DiscordNotifyStatus { get; set; } = true;
+    public bool DiscordNotifyCrashes { get; set; } = true;
+    public bool DiscordNotifyPlayers { get; set; }
+    public bool DiscordNotifyUpdates { get; set; } = true;
+    public bool DiscordNotifyBackups { get; set; } = true;
 }

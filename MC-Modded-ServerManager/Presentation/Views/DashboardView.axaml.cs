@@ -1,5 +1,7 @@
 using System.Collections.Specialized;
 using Avalonia.Controls;
+using Avalonia.Input;
+using Avalonia.Interactivity;
 using Avalonia.Threading;
 using MC_Modded_ServerManager.Presentation.ViewModels;
 
@@ -13,6 +15,45 @@ public partial class DashboardView : UserControl
     {
         InitializeComponent();
         DataContextChanged += (_, _) => AttachConsoleAutoScroll();
+        // Tunnel so Enter/Up/Down are seen before the TextBox handles them.
+        CommandBox.AddHandler(KeyDownEvent, CommandBox_KeyDown, RoutingStrategies.Tunnel);
+        BroadcastBox.AddHandler(KeyDownEvent, BroadcastBox_KeyDown, RoutingStrategies.Tunnel);
+    }
+
+    private void CommandBox_KeyDown(object? sender, KeyEventArgs e)
+    {
+        if (_viewModel is null)
+        {
+            return;
+        }
+
+        switch (e.Key)
+        {
+            case Key.Enter:
+                _viewModel.SendConsoleCommandCommand.Execute(null);
+                e.Handled = true;
+                break;
+            case Key.Up when _viewModel.PreviousCommand() is { } previous:
+                _viewModel.ConsoleCommandText = previous;
+                CommandBox.CaretIndex = previous.Length;
+                e.Handled = true;
+                break;
+            case Key.Down:
+                var next = _viewModel.NextCommand();
+                _viewModel.ConsoleCommandText = next;
+                CommandBox.CaretIndex = next.Length;
+                e.Handled = true;
+                break;
+        }
+    }
+
+    private void BroadcastBox_KeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter && _viewModel is not null)
+        {
+            _viewModel.SendBroadcastCommand.Execute(null);
+            e.Handled = true;
+        }
     }
 
     /// <summary>Keeps the console scrolled to the newest line, like a terminal.</summary>

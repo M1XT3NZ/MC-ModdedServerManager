@@ -12,17 +12,98 @@ public sealed class BackupService : IBackupService
 {
     private readonly LiteDbContext _context;
     private readonly AppDataPaths _paths;
+    private readonly INotificationService _notifications;
     private readonly ILogger<BackupService> _logger;
     private readonly object _gate = new();
 
-    public BackupService(LiteDbContext context, AppDataPaths paths, ILogger<BackupService> logger)
+    public BackupService(LiteDbContext context, AppDataPaths paths, INotificationService notifications, ILogger<BackupService> logger)
     {
         _context = context;
         _paths = paths;
+        _notifications = notifications;
         _logger = logger;
     }
 
     public async Task<OperationResult<BackupEntry>> CreateBackupAsync(
+        ServerProfile profile,
+        string reason,
+        IProgress<OperationProgress>? progress,
+        CancellationToken cancellationToken)
+    {
+        var result = await CreateBackupCoreAsync(profile, reason, progress, cancellationToken);
+        if (!result.Success)
+        {
+            _notifications.Notify(NotificationKind.Backup, $"⚠️ **{profile.ServerName}**: {reason} backup failed. {result.Message}");
+        }
+        else if (result.Value is not null && !string.IsNullOrWhiteSpace(profile.Backup.CopyToDirectory))
+        {
+            var copy = await CopyToSecondFolderAsync(profile, result.Value.FilePath, cancellationToken);
+            if (!copy.Success)
+            {
+                _notifications.Notify(NotificationKind.Backup, $"⚠️ **{profile.ServerName}**: backup created, but {copy.Message}");
+                return OperationResult<BackupEntry>.Ok(result.Value, $"Backup created, but {copy.Message}");
+            }
+        }
+
+        return result;
+    }
+
+    /// <summary>Copies a finished backup to the profile's second folder (another drive or a network share).</summary>
+    private async Task<OperationResult> CopyToSecondFolderAsync(ServerProfile profile, string backupPath, CancellationToken cancellationToken)
+    {
+        var folder = ResolveCopyDirectory(profile);
+        try
+        {
+            var size = new FileInfo(backupPath).Length;
+            var space = DiskSpace.Require(folder, size + 256L * 1024 * 1024, "the backup copy");
+            if (!space.Success)
+            {
+                return OperationResult.Fail($"copying it failed. {space.Message}");
+            }
+
+            Directory.CreateDirectory(folder);
+            var destination = Path.Combine(folder, Path.GetFileName(backupPath));
+            var partial = destination + ".partial";
+            // Copy under a temporary name so an interrupted copy never looks like a complete backup.
+            await using (var source = new FileStream(backupPath, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20, useAsync: true))
+            await using (var target = new FileStream(partial, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20, useAsync: true))
+            {
+                await source.CopyToAsync(target, cancellationToken);
+            }
+
+            File.Move(partial, destination, overwrite: true);
+            PruneCopies(profile, folder);
+            return OperationResult.Ok();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _logger.LogError(ex, "Copying backup of {ServerName} to {Folder} failed", profile.ServerName, folder);
+            return OperationResult.Fail($"copying it to {folder} failed: {ex.Message}", ex);
+        }
+    }
+
+    /// <summary>Applies the same keep-last / max-age rules to the second folder.</summary>
+    private void PruneCopies(ServerProfile profile, string folder)
+    {
+        var prefix = MakeSafeFileName(profile.ServerName) + "_";
+        var copies = new DirectoryInfo(folder).EnumerateFiles(prefix + "*.zip")
+            .OrderByDescending(file => file.LastWriteTimeUtc)
+            .ToList();
+        var keepLast = Math.Max(1, profile.Backup.KeepLastBackups);
+        var cutoff = profile.Backup.DeleteBackupsOlderThanDays > 0
+            ? DateTime.UtcNow.AddDays(-profile.Backup.DeleteBackupsOlderThanDays)
+            : DateTime.MinValue;
+        foreach (var file in copies.Skip(keepLast).Concat(copies.Take(keepLast).Skip(1).Where(file => file.LastWriteTimeUtc < cutoff)))
+        {
+            TryDeleteFile(file.FullName);
+        }
+    }
+
+    private string ResolveCopyDirectory(ServerProfile profile) => Path.Combine(
+        Path.GetFullPath(Environment.ExpandEnvironmentVariables(profile.Backup.CopyToDirectory.Trim())),
+        MakeSafeFileName(profile.ServerName));
+
+    private async Task<OperationResult<BackupEntry>> CreateBackupCoreAsync(
         ServerProfile profile,
         string reason,
         IProgress<OperationProgress>? progress,
@@ -60,6 +141,22 @@ public sealed class BackupService : IBackupService
                 }
 
                 return OperationResult<BackupEntry>.Ok(emptyEntry, "Backup created with an empty-server marker.");
+            }
+
+            // The last backup's size is the best guess for this one; without one, assume the zip is
+            // about three quarters of the raw files (worlds compress poorly).
+            long lastSize;
+            lock (_gate)
+            {
+                lastSize = _context.Backups.Find(entry => entry.ServerId == profile.Id)
+                    .OrderByDescending(entry => entry.CreatedAt).FirstOrDefault()?.SizeBytes ?? 0;
+            }
+
+            var estimate = lastSize > 0 ? lastSize * 5 / 4 : files.Sum(file => new FileInfo(file).Length) * 3 / 4;
+            var space = DiskSpace.Require(backupDirectory, estimate + 256L * 1024 * 1024, "a backup");
+            if (!space.Success)
+            {
+                return OperationResult<BackupEntry>.Fail(space.Message);
             }
 
             progress?.Report(new OperationProgress { Operation = "Backup", Detail = "Creating zip archive", Percent = 0 });

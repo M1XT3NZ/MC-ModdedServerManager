@@ -24,7 +24,7 @@
                 </StackPanel>
 
                 <!-- Navigation -->
-                <ListBox DockPanel.Dock="Top" Classes="nav" SelectedIndex="{Binding SelectedTabIndex}" Margin="0,0,0,20">
+                <ListBox DockPanel.Dock="Top" Classes="nav" Tapped="Sidebar_Tapped" SelectedIndex="{Binding SelectedTabIndex}" IsEnabled="{Binding HasServers}" Margin="0,0,0,20">
                     <ListBoxItem>
                         <StackPanel Orientation="Horizontal" Spacing="12">
                             <PathIcon Data="{StaticResource IconDashboard}" />
@@ -74,11 +74,11 @@
                 <!-- Servers -->
                 <Grid DockPanel.Dock="Top" ColumnDefinitions="*,Auto" Margin="6,0,0,6">
                     <TextBlock Text="SERVERS" Classes="caption" VerticalAlignment="Center" />
-                    <Button Grid.Column="1" Classes="icon" Command="{Binding NewProfileCommand}" ToolTip.Tip="New server profile">
+                    <Button Grid.Column="1" Classes="icon" Command="{Binding NewProfileCommand}" ToolTip.Tip="Add a server">
                         <PathIcon Data="{StaticResource IconAdd}" />
                     </Button>
                 </Grid>
-                <ListBox Classes="servers" ItemsSource="{Binding ServerItems}" SelectedItem="{Binding SelectedServerItem}">
+                <ListBox Classes="servers" Tapped="Sidebar_Tapped" ItemsSource="{Binding ServerItems}" SelectedItem="{Binding SelectedServerItem}">
                     <ListBox.ItemTemplate>
                         <DataTemplate>
                             <Grid ColumnDefinitions="Auto,*">
@@ -106,7 +106,7 @@
             </Border>
 
             <!-- Header: selected server + lifecycle actions, shared by every page -->
-            <Border DockPanel.Dock="Top" BorderBrush="{StaticResource BorderBrush}" BorderThickness="0,0,0,1" Padding="28,20,28,18">
+            <Border DockPanel.Dock="Top" IsVisible="{Binding ShowServerPages}" BorderBrush="{StaticResource BorderBrush}" BorderThickness="0,0,0,1" Padding="28,20,28,18">
                 <Grid ColumnDefinitions="*,Auto">
                     <StackPanel Spacing="6">
                         <TextBlock Classes="page-title" Text="{Binding SelectedProfile.ServerName, TargetNullValue=No server selected}" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
@@ -117,6 +117,7 @@
                                     <TextBlock Text="{Binding SelectedRuntimeState.Status, TargetNullValue=Offline}" FontSize="12" FontWeight="SemiBold" />
                                 </StackPanel>
                             </Border>
+                            <TextBlock Text="{Binding UptimeText}" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource AccentAltBrush}" VerticalAlignment="Center" IsVisible="{Binding UptimeText, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
                             <TextBlock Text="{Binding SelectedRuntimeState.StatusMessage}" Classes="muted" FontSize="12" VerticalAlignment="Center" />
                         </StackPanel>
                     </StackPanel>
@@ -152,15 +153,20 @@
                 </Grid>
             </Border>
 
-            <!-- Pages: one visible at a time -->
-            <Panel Margin="28,20,28,0">
-                <views:DashboardView IsVisible="{Binding SelectedTabIndex, Converter={x:Static conv:IndexEqualsConverter.Instance}, ConverterParameter=0}" />
-                <views:ProfilesView IsVisible="{Binding SelectedTabIndex, Converter={x:Static conv:IndexEqualsConverter.Instance}, ConverterParameter=1}" />
-                <views:LogsView IsVisible="{Binding SelectedTabIndex, Converter={x:Static conv:IndexEqualsConverter.Instance}, ConverterParameter=2}" />
-                <views:BackupsView IsVisible="{Binding SelectedTabIndex, Converter={x:Static conv:IndexEqualsConverter.Instance}, ConverterParameter=3}" />
-                <views:UpdatesView IsVisible="{Binding SelectedTabIndex, Converter={x:Static conv:IndexEqualsConverter.Instance}, ConverterParameter=4}" />
-                <views:SchedulesView IsVisible="{Binding SelectedTabIndex, Converter={x:Static conv:IndexEqualsConverter.Instance}, ConverterParameter=5}" />
-                <views:SettingsView IsVisible="{Binding SelectedTabIndex, Converter={x:Static conv:IndexEqualsConverter.Instance}, ConverterParameter=6}" />
+            <Panel>
+                <!-- First run: no servers yet -->
+                <views:WelcomeView Margin="28,20,28,0" IsVisible="{Binding ShowWelcome}" />
+
+                <!-- Pages: one visible at a time -->
+                <Panel Margin="28,20,28,0" IsVisible="{Binding ShowServerPages}">
+                    <views:DashboardView IsVisible="{Binding SelectedTabIndex, Converter={x:Static conv:IndexEqualsConverter.Instance}, ConverterParameter=0}" />
+                    <views:ProfilesView IsVisible="{Binding SelectedTabIndex, Converter={x:Static conv:IndexEqualsConverter.Instance}, ConverterParameter=1}" />
+                    <views:LogsView IsVisible="{Binding SelectedTabIndex, Converter={x:Static conv:IndexEqualsConverter.Instance}, ConverterParameter=2}" />
+                    <views:BackupsView IsVisible="{Binding SelectedTabIndex, Converter={x:Static conv:IndexEqualsConverter.Instance}, ConverterParameter=3}" />
+                    <views:UpdatesView IsVisible="{Binding SelectedTabIndex, Converter={x:Static conv:IndexEqualsConverter.Instance}, ConverterParameter=4}" />
+                    <views:SchedulesView IsVisible="{Binding SelectedTabIndex, Converter={x:Static conv:IndexEqualsConverter.Instance}, ConverterParameter=5}" />
+                    <views:SettingsView IsVisible="{Binding SelectedTabIndex, Converter={x:Static conv:IndexEqualsConverter.Instance}, ConverterParameter=6}" />
+                </Panel>
             </Panel>
         </DockPanel>
     </Grid>

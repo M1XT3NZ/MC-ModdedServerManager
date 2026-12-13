@@ -27,10 +27,7 @@ public static class AppHost
         return Host.CreateDefaultBuilder(args)
             .UseSerilog((_, logger) =>
             {
-                var logDirectory = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-                    "ModdedMinecraftServerManager",
-                    "logs");
+                var logDirectory = Path.Combine(AppDataPaths.DefaultRoot, "logs");
                 Directory.CreateDirectory(logDirectory);
 
                 logger
@@ -68,7 +65,11 @@ public static class AppHost
                 services.AddSingleton<IJavaRuntimeService, JavaRuntimeService>();
                 services.AddSingleton<IModLoaderInstallerService, ModLoaderInstallerService>();
                 services.AddSingleton<IStartupRegistrationService, StartupRegistrationService>();
+                services.AddSingleton<RunningServerStore>();
                 services.AddSingleton<IServerProcessService, ServerProcessService>();
+                services.AddHttpClient(DiscordNotificationService.HttpClientName, client => client.Timeout = TimeSpan.FromSeconds(15));
+                services.AddSingleton<DiscordNotificationService>();
+                services.AddSingleton<INotificationService>(provider => provider.GetRequiredService<DiscordNotificationService>());
                 services.AddSingleton<IBackupService, BackupService>();
                 services.AddSingleton<ICurseForgeService, CurseForgeService>();
                 services.AddSingleton<IModpackUpdateService, ModpackUpdateService>();
@@ -76,6 +77,7 @@ public static class AppHost
                 services.AddSingleton<IRestartSchedulerService, RestartSchedulerService>();
 
                 services.AddHostedService(provider => (AdminMessageService)provider.GetRequiredService<IAdminMessageService>());
+                services.AddHostedService(provider => provider.GetRequiredService<DiscordNotificationService>());
                 services.AddHostedService(provider => (RestartSchedulerService)provider.GetRequiredService<IRestartSchedulerService>());
 
                 services.AddSingleton<MainViewModel>();

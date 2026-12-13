@@ -21,11 +21,17 @@
                         <Grid ColumnDefinitions="*,16,*">
                             <StackPanel>
                                 <TextBlock Text="Server folder" Classes="field-label" />
-                                <TextBox Text="{Binding SelectedProfile.ServerRootFolder}" />
+                                <Grid Classes="input-row" ColumnDefinitions="*,Auto" Margin="0,0,0,12">
+                                    <TextBox Text="{Binding SelectedProfile.ServerRootFolder}" />
+                                    <Button Grid.Column="1" Content="Browse…" Command="{Binding BrowseFolderCommand}" CommandParameter="ServerRoot" />
+                                </Grid>
                             </StackPanel>
                             <StackPanel Grid.Column="2">
                                 <TextBlock Text="Working directory (optional)" Classes="field-label" />
-                                <TextBox Text="{Binding SelectedProfile.WorkingDirectory}" PlaceholderText="Defaults to the script's folder or the server folder" />
+                                <Grid Classes="input-row" ColumnDefinitions="*,Auto" Margin="0,0,0,12">
+                                    <TextBox Text="{Binding SelectedProfile.WorkingDirectory}" PlaceholderText="Defaults to the script's folder or the server folder" />
+                                    <Button Grid.Column="1" Content="Browse…" Command="{Binding BrowseFolderCommand}" CommandParameter="WorkingDirectory" />
+                                </Grid>
                             </StackPanel>
                         </Grid>
                     </StackPanel>
@@ -33,12 +39,20 @@
 
                 <Border Classes="card">
                     <StackPanel>
-                        <TextBlock Text="Launch" Classes="section-title" />
-                        <TextBlock Text="How the server process is started. Modpack updates fill these in automatically when they install a startup script or loader jar." Classes="section-hint" />
+                        <Grid ColumnDefinitions="*,Auto">
+                            <StackPanel>
+                                <TextBlock Text="Launch" Classes="section-title" />
+                                <TextBlock Text="How the server process is started. Modpack installs fill these in; Detect finds a start script or server jar in the server folder." Classes="section-hint" />
+                            </StackPanel>
+                            <Button Grid.Column="1" Content="Detect" Command="{Binding DetectLaunchCommand}" VerticalAlignment="Top" />
+                        </Grid>
                         <Grid ColumnDefinitions="2*,16,*,16,*">
                             <StackPanel>
                                 <TextBlock Text="Java executable" Classes="field-label" />
-                                <TextBox Text="{Binding SelectedProfile.JavaExecutablePath}" PlaceholderText="java" />
+                                <Grid Classes="input-row" ColumnDefinitions="*,Auto" Margin="0,0,0,12">
+                                    <TextBox Text="{Binding SelectedProfile.JavaExecutablePath}" PlaceholderText="java (matched and downloaded automatically)" />
+                                    <Button Grid.Column="1" Content="Browse…" Command="{Binding BrowseFileCommand}" CommandParameter="Java" />
+                                </Grid>
                             </StackPanel>
                             <StackPanel Grid.Column="2">
                                 <TextBlock Text="Min memory" Classes="field-label" />
@@ -53,11 +67,17 @@
                         <Grid ColumnDefinitions="*,16,*">
                             <StackPanel>
                                 <TextBlock Text="Server jar" Classes="field-label" />
-                                <TextBox Text="{Binding SelectedProfile.ServerJarPath}" PlaceholderText="e.g. fabric-server-launch.jar" />
+                                <Grid Classes="input-row" ColumnDefinitions="*,Auto" Margin="0,0,0,12">
+                                    <TextBox Text="{Binding SelectedProfile.ServerJarPath}" PlaceholderText="e.g. fabric-server-launch.jar" />
+                                    <Button Grid.Column="1" Content="Browse…" Command="{Binding BrowseFileCommand}" CommandParameter="ServerJar" />
+                                </Grid>
                             </StackPanel>
                             <StackPanel Grid.Column="2">
                                 <TextBlock Text="Startup script" Classes="field-label" />
-                                <TextBox Text="{Binding SelectedProfile.StartupScriptPath}" PlaceholderText="e.g. run.bat or startserver.bat" />
+                                <Grid Classes="input-row" ColumnDefinitions="*,Auto" Margin="0,0,0,12">
+                                    <TextBox Text="{Binding SelectedProfile.StartupScriptPath}" PlaceholderText="e.g. run.bat or startserver.bat" />
+                                    <Button Grid.Column="1" Content="Browse…" Command="{Binding BrowseFileCommand}" CommandParameter="StartupScript" />
+                                </Grid>
                             </StackPanel>
                         </Grid>
                         <Grid ColumnDefinitions="*,16,*">
@@ -92,9 +112,12 @@
                         <Grid ColumnDefinitions="*,Auto">
                             <StackPanel>
                                 <TextBlock Text="RCON" Classes="section-title" />
-                                <TextBlock Text="Remote console for commands and player counts. Must match enable-rcon, rcon.port and rcon.password in server.properties." Classes="section-hint" />
+                                <TextBlock Text="Remote console for reliable commands and player counts. Set up automatically writes a random password to server.properties and fills these in." Classes="section-hint" />
                             </StackPanel>
-                            <ToggleSwitch Grid.Column="1" IsChecked="{Binding SelectedProfile.Rcon.Enabled}" OnContent="Enabled" OffContent="Disabled" VerticalAlignment="Top" />
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="12" VerticalAlignment="Top">
+                                <Button Content="Set up automatically" Command="{Binding SetUpRconCommand}" />
+                                <ToggleSwitch IsChecked="{Binding SelectedProfile.Rcon.Enabled}" OnContent="Enabled" OffContent="Disabled" />
+                            </StackPanel>
                         </Grid>
                         <Grid ColumnDefinitions="2*,16,*,16,2*" IsEnabled="{Binding SelectedProfile.Rcon.Enabled}">
                             <StackPanel>

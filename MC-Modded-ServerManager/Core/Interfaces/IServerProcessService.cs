@@ -15,4 +15,9 @@ public interface IServerProcessService
 
     /// <summary>Asks the running server for its player list (RCON if enabled, otherwise stdin) and updates the runtime state.</summary>
     Task<OperationResult> RefreshPlayersAsync(ServerProfile profile, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Picks up servers that kept running while the manager was closed. Returns the names of the servers reconnected.
+    /// </summary>
+    IReadOnlyList<string> ReconnectRunningServers(IEnumerable<ServerProfile> profiles);
 }
