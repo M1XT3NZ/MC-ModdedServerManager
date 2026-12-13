@@ -53,6 +53,8 @@ public sealed class AppUpdateService
     /// Only the published single-file exe can replace itself. A development build (exe plus dlls, run from an IDE)
     /// gets the release page instead.
     /// </summary>
+    [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("SingleFile", "IL3000",
+        Justification = "The empty location is exactly how a single-file app is detected.")]
     public static bool CanInstallInPlace =>
         OperatingSystem.IsWindows() &&
         string.IsNullOrEmpty(typeof(AppUpdateService).Assembly.Location) &&
