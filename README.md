@@ -302,6 +302,12 @@ In **App Settings → Discord notifications**, paste a channel webhook URL (in D
 
 Events: a server starts, stops or restarts; a server crashes; a player joins or leaves (off by default); a modpack is installed or updated, or an update fails; a backup fails. Reconnecting after the manager restarts is not reported as a start. Messages are queued and sent in the background, so a slow or unreachable Discord never delays a server.
 
+## Updating the Manager
+
+The manager checks GitHub for a newer release at start and every 12 hours (turn this off under **App Settings → App updates**, where **Check Now** checks right away). When one is found, an **Update to x.y.z** button appears in the sidebar. It downloads the release, verifies its checksum, replaces the exe and restarts the manager. Your servers keep running and the new version reconnects to them.
+
+Only the published single-file exe can update itself. A development build opens the release page instead. Version 1.0.0 has no updater, so download 1.1.0 once by hand.
+
 ## Project Layout
 
 - `App/` – `Program.cs` (entry point: builds the host, migrates old data, starts Avalonia), `App.axaml` (theme, colors, style classes), `MainWindow.axaml`

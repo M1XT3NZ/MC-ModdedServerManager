@@ -1,6 +1,7 @@
 using Avalonia;
 using MC_Modded_ServerManager.Core.Interfaces;
 using MC_Modded_ServerManager.Infrastructure.Storage;
+using MC_Modded_ServerManager.Infrastructure.Updates;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -13,6 +14,8 @@ internal static class Program
     [STAThread]
     public static int Main(string[] args)
     {
+        // After an app update: wait for the old version to close, then remove its exe.
+        AppUpdateService.FinishPreviousUpdate(args);
         using var host = AppHost.Build(args);
 
         // Runs before any service opens the database; the UI is not up yet, so nothing blocks on it.

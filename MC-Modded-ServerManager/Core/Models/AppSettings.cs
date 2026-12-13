@@ -22,6 +22,9 @@ public sealed class AppSettings
     /// <summary>Domain that points at this machine; servers get addresses below it (atm10.example.com).</summary>
     public string BaseDomain { get; set; } = string.Empty;
 
+    /// <summary>Look for a newer version of the manager on GitHub at start and every 12 hours.</summary>
+    public bool CheckForAppUpdates { get; set; } = true;
+
     /// <summary>The PC only runs servers, so memory suggestions can use most of the RAM.</summary>
     public bool DedicatedServerMachine { get; set; }
 

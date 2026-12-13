@@ -11,6 +11,7 @@ using MC_Modded_ServerManager.Infrastructure.ProcessManagement;
 using MC_Modded_ServerManager.Infrastructure.Rcon;
 using MC_Modded_ServerManager.Infrastructure.Scheduling;
 using MC_Modded_ServerManager.Infrastructure.Storage;
+using MC_Modded_ServerManager.Infrastructure.Updates;
 using MC_Modded_ServerManager.Infrastructure.Windows;
 using MC_Modded_ServerManager.Presentation.ViewModels;
 using Microsoft.Extensions.DependencyInjection;
@@ -66,6 +67,8 @@ public static class AppHost
                 services.AddSingleton<IModLoaderInstallerService, ModLoaderInstallerService>();
                 services.AddSingleton<IStartupRegistrationService, StartupRegistrationService>();
                 services.AddSingleton<RunningServerStore>();
+                services.AddHttpClient(AppUpdateService.HttpClientName, AppUpdateService.ConfigureClient);
+                services.AddSingleton<AppUpdateService>();
                 services.AddSingleton<IServerProcessService, ServerProcessService>();
                 services.AddHttpClient(DiscordNotificationService.HttpClientName, client => client.Timeout = TimeSpan.FromSeconds(15));
                 services.AddSingleton<DiscordNotificationService>();

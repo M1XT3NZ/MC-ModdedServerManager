@@ -12,6 +12,7 @@ using MC_Modded_ServerManager.Core.Models;
 using MC_Modded_ServerManager.Infrastructure.Minecraft;
 using MC_Modded_ServerManager.Infrastructure.Networking;
 using MC_Modded_ServerManager.Infrastructure.Storage;
+using MC_Modded_ServerManager.Infrastructure.Updates;
 using MC_Modded_ServerManager.Infrastructure.Windows;
 using MC_Modded_ServerManager.Presentation.Dialogs;
 using MC_Modded_ServerManager.Presentation.Views;
@@ -217,6 +218,28 @@ public sealed partial class MainViewModel : ObservableObject
     public Array UpdateStrategies { get; } = Enum.GetValues<UpdateStrategy>();
 
     private readonly INotificationService _notifications;
+    private readonly AppUpdateService _appUpdates;
+    private DispatcherTimer? _appUpdateTimer;
+
+    /// <summary>A newer release of the manager, once a check has found one.</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasAppUpdate))]
+    [NotifyPropertyChangedFor(nameof(AppUpdateButtonText))]
+    [NotifyCanExecuteChangedFor(nameof(InstallAppUpdateCommand))]
+    private AppUpdateInfo? availableAppUpdate;
+
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(CheckAppUpdateCommand))]
+    [NotifyCanExecuteChangedFor(nameof(InstallAppUpdateCommand))]
+    private bool isUpdatingApp;
+
+    /// <summary>Result of the last update check, for App Settings.</summary>
+    [ObservableProperty]
+    private string appUpdateStatus = string.Empty;
+
+    public bool HasAppUpdate => AvailableAppUpdate is not null;
+
+    public string AppUpdateButtonText => AvailableAppUpdate is { } update ? $"Update to {update.Version}" : string.Empty;
 
     // ---- Server address (subdomain) ----
     private ServerAddressPlan? _addressPlan;
@@ -264,9 +287,11 @@ public sealed partial class MainViewModel : ObservableObject
         ILogService logService,
         IStartupRegistrationService startupRegistration,
         INotificationService notifications,
+        AppUpdateService appUpdates,
         AppDataPaths paths,
         ILogger<MainViewModel> logger)
     {
+        _appUpdates = appUpdates;
         _startupRegistration = startupRegistration;
         _notifications = notifications;
         _profileRepository = profileRepository;
@@ -357,6 +382,7 @@ public sealed partial class MainViewModel : ObservableObject
         await ShowEulaNoticeOnceAsync();
         _startupRegistration.Apply(Settings.StartWithWindows);
         _ = FillMissingCurseForgeMetadataAsync(needsMetadata);
+        StartAppUpdateChecks();
         _ = StartAutoStartProfilesAsync();
     }
 
@@ -871,6 +897,113 @@ public sealed partial class MainViewModel : ObservableObject
 
         await Avalonia.Input.Platform.ClipboardExtensions.SetTextAsync(clipboard, text);
         StatusMessage = $"Copied {text}";
+    }
+
+    private void StartAppUpdateChecks()
+    {
+        if (_appUpdates is null)
+        {
+            return;
+        }
+
+        _appUpdateTimer = new DispatcherTimer { Interval = TimeSpan.FromHours(12) };
+        _appUpdateTimer.Tick += async (_, _) => await CheckAppUpdateCoreAsync(quiet: true);
+        _appUpdateTimer.Start();
+        _ = CheckAppUpdateCoreAsync(quiet: true);
+    }
+
+    private bool CanCheckAppUpdate() => !IsUpdatingApp;
+
+    [RelayCommand(CanExecute = nameof(CanCheckAppUpdate))]
+    private Task CheckAppUpdateAsync() => CheckAppUpdateCoreAsync(quiet: false);
+
+    /// <param name="quiet">Automatic checks honor the setting and don't report "no update" or network errors.</param>
+    private async Task CheckAppUpdateCoreAsync(bool quiet)
+    {
+        if (quiet && !Settings.CheckForAppUpdates)
+        {
+            return;
+        }
+
+        var result = await _appUpdates.CheckAsync(CancellationToken.None);
+        if (result.Success)
+        {
+            AvailableAppUpdate = result.Value;
+        }
+
+        AppUpdateStatus = result.Message;
+        if (!quiet || result.Value is not null)
+        {
+            StatusMessage = result.Message;
+        }
+    }
+
+    private bool CanInstallAppUpdate() => HasAppUpdate && !IsUpdatingApp;
+
+    /// <summary>Installs the newer version and restarts the manager. Servers keep running and are reconnected.</summary>
+    [RelayCommand(CanExecute = nameof(CanInstallAppUpdate))]
+    private async Task InstallAppUpdateAsync()
+    {
+        if (AvailableAppUpdate is not { } update)
+        {
+            return;
+        }
+
+        if (!AppUpdateService.CanInstallInPlace || update.DownloadUrl is null)
+        {
+            OpenUrl(update.PageUrl);
+            StatusMessage = "This copy can't update itself; the release page is open in your browser.";
+            return;
+        }
+
+        var confirmed = await DialogService.ConfirmAsync(
+            "Update the manager",
+            $"Install version {update.Version} and restart the manager?\n\nYour servers keep running; the new version reconnects to them.",
+            "Install and restart");
+        if (!confirmed)
+        {
+            return;
+        }
+
+        IsUpdatingApp = true;
+        var installed = false;
+        try
+        {
+            await RunBusyAsync("Updating app", async token =>
+            {
+                var result = await _appUpdates.DownloadAndInstallAsync(update, CreateProgress(), token);
+                installed = result.Success;
+                return result;
+            });
+        }
+        finally
+        {
+            IsUpdatingApp = false;
+        }
+
+        if (!installed)
+        {
+            AppUpdateStatus = StatusMessage;
+            return;
+        }
+
+        AppUpdateService.StartNewVersion();
+        (Avalonia.Application.Current?.ApplicationLifetime as Avalonia.Controls.ApplicationLifetimes.IClassicDesktopStyleApplicationLifetime)?.Shutdown();
+    }
+
+    [RelayCommand]
+    private void OpenAppReleaseNotes() => OpenUrl(AvailableAppUpdate?.PageUrl ?? AppUpdateService.ReleasesPage);
+
+    private void OpenUrl(string url)
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+        }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
+        {
+            StatusMessage = $"Could not open {url}: {ex.Message}";
+        }
     }
 
     [RelayCommand]

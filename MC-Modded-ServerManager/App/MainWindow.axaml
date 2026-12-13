@@ -69,7 +69,12 @@
                     </ListBoxItem>
                 </ListBox>
 
-                <TextBlock DockPanel.Dock="Bottom" Text="{Binding AppVersion, StringFormat=Version {0}}" Classes="caption" FontWeight="Normal" LetterSpacing="0" Margin="6,8,0,0" />
+                <StackPanel DockPanel.Dock="Bottom" Margin="0,8,0,0" Spacing="6">
+                    <Button Classes="accent" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center"
+                            Content="{Binding AppUpdateButtonText}" Command="{Binding InstallAppUpdateCommand}"
+                            IsVisible="{Binding HasAppUpdate}" ToolTip.Tip="Installs the new version and restarts the manager. Servers keep running." />
+                    <TextBlock Text="{Binding AppVersion, StringFormat=Version {0}}" Classes="caption" FontWeight="Normal" LetterSpacing="0" Margin="6,0,0,0" />
+                </StackPanel>
 
                 <!-- Servers -->
                 <Grid DockPanel.Dock="Top" ColumnDefinitions="*,Auto" Margin="6,0,0,6">
