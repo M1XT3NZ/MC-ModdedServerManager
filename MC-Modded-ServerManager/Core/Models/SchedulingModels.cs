@@ -42,13 +42,29 @@ public sealed class AdminMessageSettings
     public List<AdminMessageTemplate> Templates { get; set; } = AdminMessageTemplate.Defaults();
 }
 
-public sealed class AdminMessageTemplate
+/// <summary>Announces <see cref="LastSentAt"/> changes, which happen in the background while the list is on screen.</summary>
+public sealed class AdminMessageTemplate : System.ComponentModel.INotifyPropertyChanged
 {
+    private DateTimeOffset? _lastSentAt;
+
+    public event System.ComponentModel.PropertyChangedEventHandler? PropertyChanged;
+
     public Guid Id { get; set; } = Guid.NewGuid();
     public string Category { get; set; } = "General";
     public string Message { get; set; } = string.Empty;
     public bool Enabled { get; set; } = true;
-    public DateTimeOffset? LastSentAt { get; set; }
+    public DateTimeOffset? LastSentAt
+    {
+        get => _lastSentAt;
+        set
+        {
+            if (_lastSentAt != value)
+            {
+                _lastSentAt = value;
+                PropertyChanged?.Invoke(this, new System.ComponentModel.PropertyChangedEventArgs(nameof(LastSentAt)));
+            }
+        }
+    }
 
     public static List<AdminMessageTemplate> Defaults() =>
     [

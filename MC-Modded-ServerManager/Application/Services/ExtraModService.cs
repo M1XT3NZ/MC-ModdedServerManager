@@ -174,8 +174,7 @@ public sealed partial class ExtraModService : IExtraModService
             return OperationResult.Fail($"Could not delete {mod.FileName}: {ex.Message}", ex);
         }
 
-        profile.ExtraMods.RemoveAll(existing => existing.Id == mod.Id);
-        await _profiles.SaveAsync(profile, cancellationToken);
+        await _profiles.UpdateAsync(profile, p => p.ExtraMods.RemoveAll(existing => existing.Id == mod.Id), cancellationToken);
         return OperationResult.Ok($"{mod.Name} removed.");
     }
 
@@ -257,8 +256,13 @@ public sealed partial class ExtraModService : IExtraModService
             return OperationResult<ExtraMod>.Fail($"Could not copy {mod.FileName}: {ex.Message}", ex);
         }
 
-        profile.ExtraMods.Add(mod);
-        await _profiles.SaveAsync(profile, cancellationToken);
+        await _profiles.UpdateAsync(profile, p =>
+        {
+            if (p.ExtraMods.All(existing => existing.Id != mod.Id))
+            {
+                p.ExtraMods.Add(mod);
+            }
+        }, cancellationToken);
 
         var message = $"{mod.Name} added.";
         if (LooksLikeAnotherVersion(mods, mod.FileName) is { } other)

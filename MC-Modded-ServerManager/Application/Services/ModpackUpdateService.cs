@@ -340,8 +340,17 @@ public sealed class ModpackUpdateService : IModpackUpdateService
                 MinecraftVersion = parsedManifest?.MinecraftVersion ?? profile.CurseForge.MinecraftVersion,
                 ModLoader = parsedManifest?.ModLoaderId ?? profile.CurseForge.ModLoader.ToString()
             };
-            profile.InstalledModpack = installed;
-            await _profileRepository.SaveAsync(profile, cancellationToken);
+            // Only what the update changed: the installed version and how the server is launched.
+            var useScript = profile.UseStartupScript;
+            var scriptPath = profile.StartupScriptPath;
+            var jarPath = profile.ServerJarPath;
+            await _profileRepository.UpdateAsync(profile, p =>
+            {
+                p.InstalledModpack = installed;
+                p.UseStartupScript = useScript;
+                p.StartupScriptPath = scriptPath;
+                p.ServerJarPath = jarPath;
+            }, cancellationToken);
 
             // Mods added under Mods are not part of the pack: put them back (a Full update or a pack that
             // replaced the mods folder removes them) and warn about version mismatches.

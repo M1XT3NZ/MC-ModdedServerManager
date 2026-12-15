@@ -103,6 +103,31 @@ public sealed class ServerProfileRepository : IServerProfileRepository
         return Task.CompletedTask;
     }
 
+    public event EventHandler<ProfileUpdatedEventArgs>? ProfileUpdated;
+
+    public Task UpdateAsync(ServerProfile working, Action<ServerProfile> change, CancellationToken cancellationToken, bool affectsDisplay = true)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        change(working);
+        lock (_gate)
+        {
+            // Read, change and write under the lock, so two background changes can't overwrite each other.
+            var stored = _context.Profiles.FindById(working.Id);
+            if (stored is null)
+            {
+                // Deleted in the meantime; nothing to update.
+                return Task.CompletedTask;
+            }
+
+            change(stored);
+            stored.UpdatedAt = DateTimeOffset.UtcNow;
+            _context.Profiles.Upsert(stored);
+        }
+
+        ProfileUpdated?.Invoke(this, new ProfileUpdatedEventArgs(working, change, affectsDisplay));
+        return Task.CompletedTask;
+    }
+
     public Task DeleteAsync(Guid id, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();

@@ -122,7 +122,13 @@ public sealed class ServerProcessService : IServerProcessService
                         }
 
                         profile.MemoryManagedInArgsFile = true;
-                        await _profileRepository.SaveAsync(profile, cancellationToken);
+                        var (min, max) = (profile.JavaMemoryMin, profile.JavaMemoryMax);
+                        await _profileRepository.UpdateAsync(profile, p =>
+                        {
+                            p.JavaMemoryMin = min;
+                            p.JavaMemoryMax = max;
+                            p.MemoryManagedInArgsFile = true;
+                        }, cancellationToken);
                     }
 
                     if (JavaMemory.SyncUserJvmArgs(profile, scriptDirectory))
@@ -1093,7 +1099,11 @@ public sealed class ServerProcessService : IServerProcessService
                     : "RCON turned on, so the manager can reconnect to this server after the manager restarts.");
             }
 
-            await _profileRepository.SaveAsync(profile, cancellationToken);
+            var rcon = (profile.Rcon.Enabled, profile.Rcon.Host, profile.Rcon.Port, profile.Rcon.Password);
+            await _profileRepository.UpdateAsync(profile, p =>
+            {
+                (p.Rcon.Enabled, p.Rcon.Host, p.Rcon.Port, p.Rcon.Password) = rcon;
+            }, cancellationToken);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {

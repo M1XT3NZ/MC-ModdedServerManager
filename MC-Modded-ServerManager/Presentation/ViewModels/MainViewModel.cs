@@ -345,6 +345,7 @@ public sealed partial class MainViewModel : ObservableObject
         _logger = logger;
 
         _logService.LogReceived += OnLogReceived;
+        _profileRepository.ProfileUpdated += OnProfileUpdated;
         _serverProcessService.StateChanged += OnStateChanged;
         Profiles.CollectionChanged += (_, _) =>
         {
@@ -1137,11 +1138,11 @@ public sealed partial class MainViewModel : ObservableObject
         {
             case "DefaultServerDirectory":
                 Settings.DefaultServerDirectory = path;
-                OnPropertyChanged(nameof(Settings));
+                RefreshSettingsBindings();
                 return;
             case "DefaultBackupDirectory":
                 Settings.DefaultBackupDirectory = path;
-                OnPropertyChanged(nameof(Settings));
+                RefreshSettingsBindings();
                 return;
         }
 
@@ -1208,7 +1209,7 @@ public sealed partial class MainViewModel : ObservableObject
         if (target == "DefaultJava")
         {
             Settings.DefaultJavaPath = path;
-            OnPropertyChanged(nameof(Settings));
+            RefreshSettingsBindings();
             return;
         }
 
@@ -1971,7 +1972,7 @@ public sealed partial class MainViewModel : ObservableObject
             IsBusy = false;
             CurrentOperationText = "Idle";
             CurrentProgressPercent = 0;
-            SelectedRuntimeState = SelectedProfile is null ? null : _serverProcessService.GetRuntimeState(SelectedProfile);
+            ShowRuntimeState(SelectedProfile is null ? null : _serverProcessService.GetRuntimeState(SelectedProfile));
             NotifyLifecycleCommands();
             UpdateRuntimeTexts();
             RefreshSetupSteps();
@@ -2004,9 +2005,7 @@ public sealed partial class MainViewModel : ObservableObject
             ServerItems.FirstOrDefault(item => item.Profile.Id == state.ServerId)?.Refresh(state);
             if (SelectedProfile?.Id == state.ServerId)
             {
-                SelectedRuntimeState = state;
-                // The service mutates one state object, so the setter alone would not notify bindings.
-                OnPropertyChanged(nameof(SelectedRuntimeState));
+                ShowRuntimeState(state);
                 StatusMessage = state.StatusMessage;
                 NotifyLifecycleCommands();
                 UpdateRuntimeTexts();
@@ -2163,6 +2162,49 @@ public sealed partial class MainViewModel : ObservableObject
     }
 
     /// <summary>Re-reads every SelectedProfile.* binding after code changed the profile's plain properties.</summary>
+    /// <summary>Settings is a plain object too: re-read it after a Browse button changed a path in it.</summary>
+    private void RefreshSettingsBindings()
+    {
+#pragma warning disable MVVMTK0034
+        var current = settings;
+        settings = null!;
+        OnPropertyChanged(nameof(Settings));
+        settings = current;
+#pragma warning restore MVVMTK0034
+        OnPropertyChanged(nameof(Settings));
+    }
+
+    /// <summary>
+    /// Background work (scheduled restarts, update installs, RCON setup, admin messages) changes its own copy of a
+    /// profile. Apply the same change to the copy shown here, so it is visible and a later Save doesn't undo it.
+    /// </summary>
+    private void OnProfileUpdated(object? sender, ProfileUpdatedEventArgs e) => Dispatcher.UIThread.Post(() =>
+    {
+        var shown = Profiles.FirstOrDefault(profile => profile.Id == e.ProfileId);
+        if (shown is null)
+        {
+            return;
+        }
+
+        if (!ReferenceEquals(shown, e.Source))
+        {
+            e.Change(shown);
+        }
+
+        // Not shown anywhere, or shown through objects that announce their own changes (admin message send times).
+        if (!e.AffectsDisplay)
+        {
+            return;
+        }
+
+        RefreshServerItem(shown);
+        if (ReferenceEquals(shown, SelectedProfile))
+        {
+            RefreshSelectedProfileBindings();
+            RefreshExtraMods();
+        }
+    });
+
     private void RefreshSelectedProfileBindings()
     {
         // Profiles are plain objects, and re-announcing the same instance does not make Avalonia re-read
@@ -2179,6 +2221,21 @@ public sealed partial class MainViewModel : ObservableObject
         {
             RefreshServerItem(SelectedProfile);
         }
+    }
+
+    /// <summary>
+    /// The process service mutates one state object per server. Bindings such as
+    /// SelectedRuntimeState.PlayerSummary ignore a change notification that carries the same object,
+    /// so clear it first to make every binding read the new values.
+    /// </summary>
+    private void ShowRuntimeState(ServerRuntimeState? state)
+    {
+        if (ReferenceEquals(SelectedRuntimeState, state))
+        {
+            SelectedRuntimeState = null;
+        }
+
+        SelectedRuntimeState = state;
     }
 
     private void UpdateRuntimeTexts()

@@ -10,7 +10,7 @@
         <ApplicationManifest>app.manifest</ApplicationManifest>
         <ApplicationIcon>Assets\app-icon.ico</ApplicationIcon>
         <!-- The app updater compares this with the latest GitHub release tag (v1.1.0). -->
-        <Version>1.1.1</Version>
+        <Version>1.1.2</Version>
         <!-- Reflection bindings keep the WPF-style {Binding} semantics used across the views. -->
         <AvaloniaUseCompiledBindingsByDefault>false</AvaloniaUseCompiledBindingsByDefault>
     </PropertyGroup>

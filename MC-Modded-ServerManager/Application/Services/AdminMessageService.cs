@@ -69,8 +69,15 @@ public sealed class AdminMessageService : BackgroundService, IAdminMessageServic
         var result = await BroadcastAsync(profile, template.Message, cancellationToken);
         if (result.Success)
         {
-            template.LastSentAt = DateTimeOffset.UtcNow;
-            await _profileRepository.SaveAsync(profile, cancellationToken);
+            var sentAt = DateTimeOffset.UtcNow;
+            var templateId = template.Id;
+            await _profileRepository.UpdateAsync(profile, p =>
+            {
+                if (p.AdminMessages.Templates.FirstOrDefault(t => t.Id == templateId) is { } sent)
+                {
+                    sent.LastSentAt = sentAt;
+                }
+            }, cancellationToken, affectsDisplay: false);
         }
 
         return result;
