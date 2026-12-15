@@ -19,6 +19,7 @@ The app targets `.NET 10`, uses Avalonia 12 with the Fluent theme (dark), MVVM w
 - Backup retention by count and age
 - Free disk space checked before backups and modpack updates
 - Backup restore from the UI
+- Add mods on top of a modpack, from CurseForge or a jar, kept through updates
 - CurseForge modpack update checks and staged updates
 - Automatic server pack resolution, with a manifest-driven fallback for client-only packs
 - Automatic modloader server install (Forge, NeoForge, Fabric, Quilt) for packs without a ready-to-run server
@@ -147,10 +148,16 @@ The key is stored using Windows DPAPI for the current Windows user. It is not ha
    - Minecraft version filter
    - Modloader filter
    - Release type policy
-   - Safe, full, or preview update strategy
+   - Update strategy:
+     - **Safe** (default) removes only files the previous pack version installed that the new one dropped (for example old mod jars, which otherwise leave two copies of a mod and stop the server from starting). Files you added yourself stay. The manager records the pack's files in `.manager-pack-files.txt`; for a server installed before that record existed, the first update removes only stale jars in `mods` (except mods registered under **Mods**).
+     - **Full** removes everything the pack doesn't contain, except the worlds (by `level-name`), `logs`, `crash-reports`, `local`, `journeymap`, `backups` and the admin files.
+   - Mode:
+     - **Manual only**: nothing happens on its own.
+     - **Check when the app starts** and **Check every X hours**: only check, and report a new version in the activity feed and on Discord.
+     - **Check and apply at scheduled restarts**: installs updates during scheduled restarts.
 5. Use **Check for Updates**, **Preview**, or **Update Now**.
 
-Updates are downloaded to a temp folder, extracted into staging, compared against the current server folder, then applied while preserving protected paths.
+Updates are downloaded to a temp folder, extracted into staging and compared against the current server folder while the server keeps running. Only then is the server stopped, backed up and updated, so a failed download or a preview never takes it offline. If the update fails after the server was stopped, the changed files are rolled back and the server is started again. **Update Now** on a server that is already current does nothing.
 
 How the server files are chosen:
 
@@ -159,7 +166,7 @@ How the server files are chosen:
 3. If the pack has no server pack, the client pack is downloaded and the server is built from its `manifest.json`: every listed mod is downloaded into `mods`, and the `overrides` folder is copied. Mods that CurseForge tags as **Client** but not **Server** are skipped and listed in the update progress and application log.
 4. If the zip wraps everything in a single top-level folder, its contents are installed directly into the server root.
 5. If the result has neither a startup script nor a server jar, the modloader named in `manifest.json` is installed into the staging folder:
-   - **Forge / NeoForge:** the official installer is downloaded and run with `--installServer`. 1.17+ produces `run.bat` (the profile's memory settings are added to `user_jvm_args.txt`); older Forge produces a `forge-*.jar`.
+   - **Forge / NeoForge:** the official installer is downloaded and run with `--installServer`. 1.17+ produces `run.bat`; older Forge produces a `forge-*.jar`.
    - **Fabric:** the server launcher `fabric-server-launch.jar` is downloaded from Fabric Meta; it downloads the vanilla server on first start.
    - **Quilt:** the Quilt installer is run with `install server ... --download-server`, producing `quilt-server-launch.jar`.
 
@@ -193,6 +200,15 @@ Protected by default:
 
 `server.properties` and the admin JSON files can be overwritten by enabling **Overwrite admin files**.
 
+## Adding Mods
+
+**Mods** adds mods on top of the modpack, and modpack updates keep them:
+
+- **Add from CurseForge:** search CurseForge and click **Add**. The newest server file that fits the server's Minecraft version and modloader (from the installed pack, or as set under **Modpack Updates**) is downloaded into `mods`. Releases are preferred over betas. Client-only mods are refused. If the mod needs other mods the pack may not include, they are named.
+- **Add Jar:** pick a jar from disk. To keep a jar you already put into `mods` by hand through updates, pick it there.
+
+The manager keeps its own copy of each added mod (`%APPDATA%\ModdedMinecraftServerManager\extra-mods`). After every modpack update, it puts the mods back in case the update removed them. It warns when the pack now ships another version of the same mod, or moved to a Minecraft version an added mod isn't made for. **Remove** deletes the jar from `mods` and needs the server stopped, because a running server keeps its jars open. Added mods load at the server's next start.
+
 ## Scheduled Restarts
 
 1. Open **Schedules**.
@@ -203,6 +219,12 @@ Protected by default:
 6. Enable backup before restart and update check before restart if needed.
 
 The restart sequence saves the server, stops it gracefully, creates an optional backup, optionally applies a CurseForge update, and starts it again.
+
+Times are 24-hour times of day (`4`, `04:00`, `16:30`); anything else is shown as an error under the field and not saved. Countdown warnings are sent as their moment arrives, so starting the manager shortly before a restart doesn't send all earlier warnings at once. A restart missed by more than five minutes (manager closed, PC asleep) is skipped rather than run late.
+
+## Crashes
+
+With **Restart on crash**, a crashed server is started again after 5 seconds. A server that crashes more than 3 times within 10 minutes is left stopped, with a note in the log, so a broken mod or config can't cause an endless restart loop. A server launched directly with Java that exits with code 0 (an op typing `/stop`) counts as stopped, not crashed.
 
 ## Random Admin Messages
 
@@ -227,7 +249,9 @@ Supported variables:
 
 Manual backups are available in **Backups** and **Dashboard**.
 
-Backups include worlds, admin files, and optionally `config`. Logs, crash reports, libraries, and cache folders can be excluded.
+Backups include the worlds (the `level-name` from `server.properties` plus its `_nether`/`_the_end` folders), admin files, and optionally `config`. Logs, crash reports, libraries, and cache folders can be excluded. The server's own `backups` folder (used by backup mods) is not included.
+
+A backup of a running server pauses saving (`save-off`, `save-all flush`) while the files are copied and turns it back on afterwards (`save-on`), so the world in the backup is consistent.
 
 Backup file names use:
 
@@ -235,7 +259,7 @@ Backup file names use:
 servername_yyyy-MM-dd_HH-mm-ss.zip
 ```
 
-Restore requires confirmation and overwrites files contained in the selected backup.
+Restore requires confirmation and a stopped server. It first backs up the current state, then replaces each world in the backup as a whole (so chunks created after the backup don't remain) and overwrites the other files the backup contains.
 
 **Also copy each backup to** (in **Backups**) puts a second copy on another drive or a network share such as `\\nas\backups`, in a subfolder named after the server. The copy is written under a temporary name and renamed when complete, and the same retention rules apply there. If the copy fails, the backup itself is kept and the failure is reported (and sent to Discord when enabled).
 
@@ -287,6 +311,10 @@ If you own a domain that points at the server, each server can get its own addre
 If your provider has a proxy or CDN switch (an orange cloud), turn it off for these records; Minecraft can't go through it.
 
 **Check** looks the records up using this PC's own DNS servers (no outside service) and confirms the name and, if needed, the SRV record lead to the same address as your domain. New records can take a few minutes to appear. Once the check passes, the address shows in the header (click to copy) and the checklist step is done. If the server's port changes later, check again.
+
+## Memory for Servers Started by a Script
+
+Start scripts such as `run.bat` and ATM10's `startserver.bat` read their memory from `user_jvm_args.txt`. On every start, the manager writes the memory set under **Server Settings** into that file, so it is what the server actually gets. On the first start under the manager, memory already set in the file is taken over into the server settings instead of being overwritten.
 
 ## Start Scripts with Their Own Restart Loop
 

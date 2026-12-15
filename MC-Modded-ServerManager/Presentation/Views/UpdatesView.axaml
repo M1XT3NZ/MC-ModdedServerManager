@@ -14,9 +14,9 @@
                                 <TextBlock Text="CurseForge modpack" Classes="section-title" />
                                 <TextBlock Text="The pack this server tracks." Classes="section-hint" />
                             </StackPanel>
-                            <ToggleSwitch Grid.Column="1" IsChecked="{Binding SelectedProfile.CurseForge.Enabled}" OnContent="On" OffContent="Off" VerticalAlignment="Top" />
+                            <ToggleSwitch x:Name="CurseForgeToggle" Grid.Column="1" IsChecked="{Binding SelectedProfile.CurseForge.Enabled}" OnContent="On" OffContent="Off" VerticalAlignment="Top" />
                         </Grid>
-                        <StackPanel IsEnabled="{Binding SelectedProfile.CurseForge.Enabled}">
+                        <StackPanel IsEnabled="{Binding #CurseForgeToggle.IsChecked}">
                             <TextBlock Text="Modpack URL, slug, or project ID" Classes="field-label" />
                             <TextBox x:Name="ModpackReferenceBox"
                                      Text="{Binding SelectedProfile.CurseForge.ModpackReference}"
@@ -37,7 +37,7 @@
                     </StackPanel>
                 </Border>
 
-                <Border Classes="card" IsEnabled="{Binding SelectedProfile.CurseForge.Enabled}">
+                <Border Classes="card" IsEnabled="{Binding #CurseForgeToggle.IsChecked}">
                     <StackPanel>
                         <TextBlock Text="Version filters" Classes="section-title" />
                         <TextBlock Text="Which files count as an update." Classes="section-hint" />
@@ -48,7 +48,13 @@
                             </StackPanel>
                             <StackPanel Grid.Column="2">
                                 <TextBlock Text="Modloader" Classes="field-label" />
-                                <ComboBox ItemsSource="{Binding ModLoaders}" SelectedItem="{Binding SelectedProfile.CurseForge.ModLoader}" />
+                                <ComboBox ItemsSource="{Binding ModLoaders}" SelectedItem="{Binding SelectedProfile.CurseForge.ModLoader}">
+                                    <ComboBox.ItemTemplate>
+                                        <DataTemplate>
+                                            <TextBlock Text="{Binding Converter={x:Static conv:EnumDisplayConverter.Instance}}" />
+                                        </DataTemplate>
+                                    </ComboBox.ItemTemplate>
+                                </ComboBox>
                             </StackPanel>
                         </Grid>
                         <TextBlock Text="Minecraft version" Classes="field-label" />
@@ -56,14 +62,20 @@
                     </StackPanel>
                 </Border>
 
-                <Border Classes="card" IsEnabled="{Binding SelectedProfile.CurseForge.Enabled}">
+                <Border Classes="card" IsEnabled="{Binding #CurseForgeToggle.IsChecked}">
                     <StackPanel>
                         <TextBlock Text="Update behavior" Classes="section-title" />
                         <TextBlock Text="When and how updates are applied." Classes="section-hint" />
                         <Grid ColumnDefinitions="*,16,*">
                             <StackPanel>
                                 <TextBlock Text="Mode" Classes="field-label" />
-                                <ComboBox ItemsSource="{Binding UpdateModes}" SelectedItem="{Binding SelectedProfile.CurseForge.UpdateMode}" />
+                                <ComboBox ItemsSource="{Binding UpdateModes}" SelectedItem="{Binding SelectedProfile.CurseForge.UpdateMode}">
+                                    <ComboBox.ItemTemplate>
+                                        <DataTemplate>
+                                            <TextBlock Text="{Binding Converter={x:Static conv:EnumDisplayConverter.Instance}}" />
+                                        </DataTemplate>
+                                    </ComboBox.ItemTemplate>
+                                </ComboBox>
                             </StackPanel>
                             <StackPanel Grid.Column="2">
                                 <TextBlock Text="Check every (hours)" Classes="field-label" />
@@ -71,7 +83,13 @@
                             </StackPanel>
                         </Grid>
                         <TextBlock Text="Strategy" Classes="field-label" />
-                        <ComboBox ItemsSource="{Binding UpdateStrategies}" SelectedItem="{Binding SelectedProfile.CurseForge.UpdateStrategy}" />
+                        <ComboBox ItemsSource="{Binding UpdateStrategies}" SelectedItem="{Binding SelectedProfile.CurseForge.UpdateStrategy}">
+                        <ComboBox.ItemTemplate>
+                            <DataTemplate>
+                                <TextBlock Text="{Binding Converter={x:Static conv:EnumDisplayConverter.Instance}}" />
+                            </DataTemplate>
+                        </ComboBox.ItemTemplate>
+                        </ComboBox>
                         <CheckBox Content="Back up before updating" IsChecked="{Binding SelectedProfile.CurseForge.BackupBeforeUpdate}" />
                         <CheckBox Content="Restart the server after updating" IsChecked="{Binding SelectedProfile.CurseForge.RestartAfterUpdate}" />
                         <CheckBox Content="Overwrite server.properties and admin files" IsChecked="{Binding SelectedProfile.CurseForge.OverwriteAdminFiles}" />

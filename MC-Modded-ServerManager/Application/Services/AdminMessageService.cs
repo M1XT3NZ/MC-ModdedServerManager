@@ -36,7 +36,9 @@ public sealed class AdminMessageService : BackgroundService, IAdminMessageServic
             await _serverProcessService.RefreshPlayersAsync(profile, cancellationToken);
         }
 
-        var rendered = RenderMessage(profile, message, null);
+        var nextRestart = Infrastructure.Scheduling.RestartSchedulerService.NextRestart(
+            profile, _serverProcessService.GetRuntimeState(profile), DateTimeOffset.Now);
+        var rendered = RenderMessage(profile, message, nextRestart);
         return await _serverProcessService.SendCommandAsync(profile, $"say {rendered}", cancellationToken);
     }
 
@@ -83,7 +85,7 @@ public sealed class AdminMessageService : BackgroundService, IAdminMessageServic
             .Replace("{onlinePlayers}", state.OnlinePlayers?.ToString() ?? "unknown", StringComparison.OrdinalIgnoreCase)
             .Replace("{maxPlayers}", state.MaxPlayers?.ToString() ?? "unknown", StringComparison.OrdinalIgnoreCase)
             .Replace("{time}", DateTime.Now.ToShortTimeString(), StringComparison.OrdinalIgnoreCase)
-            .Replace("{nextRestart}", nextRestart?.LocalDateTime.ToString("g") ?? "not scheduled", StringComparison.OrdinalIgnoreCase)
+            .Replace("{nextRestart}", FormatRestart(nextRestart), StringComparison.OrdinalIgnoreCase)
             .Replace("{modpackVersion}", installed, StringComparison.OrdinalIgnoreCase);
     }
 
@@ -133,6 +135,21 @@ public sealed class AdminMessageService : BackgroundService, IAdminMessageServic
         }
     }
 
+    /// <summary>"04:00" today, "tomorrow 04:00", otherwise "Mon 16 Dec 04:00".</summary>
+    private static string FormatRestart(DateTimeOffset? restart)
+    {
+        if (restart is not { } value)
+        {
+            return "not scheduled";
+        }
+
+        var local = value.LocalDateTime;
+        var time = local.ToShortTimeString();
+        return local.Date == DateTime.Today ? time
+            : local.Date == DateTime.Today.AddDays(1) ? $"tomorrow {time}"
+            : $"{local:ddd d MMM} {time}";
+    }
+
     private static bool ContainsPlayerVariables(string template)
         => template.Contains("{onlinePlayers}", StringComparison.OrdinalIgnoreCase) ||
            template.Contains("{maxPlayers}", StringComparison.OrdinalIgnoreCase);
@@ -147,8 +164,8 @@ public sealed class AdminMessageService : BackgroundService, IAdminMessageServic
     private static bool IsQuietHour(AdminMessageSettings settings, DateTimeOffset now)
     {
         if (!settings.QuietHoursEnabled ||
-            !TimeSpan.TryParse(settings.QuietHoursStart, out var start) ||
-            !TimeSpan.TryParse(settings.QuietHoursEnd, out var end))
+            !Infrastructure.Scheduling.ScheduleTime.TryParse(settings.QuietHoursStart, out var start) ||
+            !Infrastructure.Scheduling.ScheduleTime.TryParse(settings.QuietHoursEnd, out var end))
         {
             return false;
         }

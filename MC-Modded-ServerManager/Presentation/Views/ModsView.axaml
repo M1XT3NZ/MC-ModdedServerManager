@@ -1,0 +1,88 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="MC_Modded_ServerManager.Presentation.Views.ModsView"
+            >
+    <Grid ColumnDefinitions="*,16,*" Margin="0,0,0,20">
+
+        <!-- Added mods -->
+        <Border Classes="card" Margin="0" Padding="0">
+            <DockPanel>
+                <Grid DockPanel.Dock="Top" ColumnDefinitions="*,Auto" Margin="20,16,16,12">
+                    <StackPanel>
+                        <TextBlock Text="Added mods" Classes="section-title" />
+                        <TextBlock Text="Mods on top of the modpack. Modpack updates keep them." Classes="muted" FontSize="12" TextWrapping="Wrap" />
+                    </StackPanel>
+                    <Button Grid.Column="1" Content="Add Jar..." Command="{Binding AddModJarCommand}" VerticalAlignment="Top"
+                            ToolTip.Tip="Add a mod jar from disk. Pick a jar already in the mods folder to keep it through updates." />
+                </Grid>
+                <TextBlock DockPanel.Dock="Bottom" Text="{Binding ModsMessage}" Classes="muted" FontSize="12" TextWrapping="Wrap" Margin="20,10"
+                           IsVisible="{Binding ModsMessage, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+                <Panel>
+                    <ListBox ItemsSource="{Binding ExtraMods}" BorderThickness="0,1,0,0" Background="Transparent">
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <Grid ColumnDefinitions="*,Auto" Margin="8,4">
+                                    <StackPanel VerticalAlignment="Center" Spacing="2">
+                                        <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                                        <TextBlock Classes="muted" FontSize="12" TextTrimming="CharacterEllipsis">
+                                            <Run Text="{Binding Source, Mode=OneWay}" />
+                                            <Run Text=" · " />
+                                            <Run Text="{Binding FileName}" />
+                                        </TextBlock>
+                                    </StackPanel>
+                                    <Button Grid.Column="1" Classes="danger-outline" Content="Remove" VerticalAlignment="Center"
+                                            Command="{Binding $parent[UserControl].DataContext.RemoveExtraModCommand}"
+                                            CommandParameter="{Binding}" />
+                                </Grid>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                    <TextBlock Text="No mods added yet. Search CurseForge on the right, or use Add Jar."
+                               Classes="muted" HorizontalAlignment="Center" VerticalAlignment="Center" TextAlignment="Center" Margin="20" TextWrapping="Wrap"
+                               IsVisible="{Binding !ExtraMods.Count}" />
+                </Panel>
+            </DockPanel>
+        </Border>
+
+        <!-- CurseForge search -->
+        <Border Grid.Column="2" Classes="card" Margin="0" Padding="0">
+            <DockPanel>
+                <StackPanel DockPanel.Dock="Top" Margin="20,16,20,12" Spacing="10">
+                    <StackPanel>
+                        <TextBlock Text="Add from CurseForge" Classes="section-title" />
+                        <TextBlock Text="{Binding ModTargetText}" Classes="muted" FontSize="12" TextWrapping="Wrap" />
+                    </StackPanel>
+                    <Grid ColumnDefinitions="*,8,Auto">
+                        <TextBox x:Name="ModSearchBox" Text="{Binding ModSearchText}" PlaceholderText="Search mods, e.g. Chunky or FTB Backups" KeyDown="ModSearchBox_KeyDown" />
+                        <Button Grid.Column="2" Content="Search" Classes="accent" Command="{Binding SearchModsCommand}" />
+                    </Grid>
+                </StackPanel>
+                <Panel>
+                    <ListBox ItemsSource="{Binding ModSearchResults}" BorderThickness="0,1,0,0" Background="Transparent">
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <Grid ColumnDefinitions="*,Auto" Margin="8,4">
+                                    <StackPanel VerticalAlignment="Center" Spacing="2" Margin="0,0,12,0">
+                                        <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                                        <TextBlock Text="{Binding Summary}" Classes="muted" FontSize="12" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis" />
+                                        <TextBlock Classes="caption" FontSize="11">
+                                            <Run Text="{Binding Author}" />
+                                            <Run Text=" · " />
+                                            <Run Text="{Binding DownloadsText, Mode=OneWay}" />
+                                        </TextBlock>
+                                    </StackPanel>
+                                    <Button Grid.Column="1" Content="Add" VerticalAlignment="Center"
+                                            Command="{Binding $parent[UserControl].DataContext.AddCurseForgeModCommand}"
+                                            CommandParameter="{Binding}" />
+                                </Grid>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                    <TextBlock Text="Adds the newest server file of the mod that fits this server. Client-only mods (minimaps, shaders) are refused, since they do nothing on a server."
+                               Classes="muted" HorizontalAlignment="Center" VerticalAlignment="Center" TextAlignment="Center" MaxWidth="360" TextWrapping="Wrap"
+                               IsVisible="{Binding !ModSearchResults.Count}" />
+                </Panel>
+            </DockPanel>
+        </Border>
+    </Grid>
+</UserControl>

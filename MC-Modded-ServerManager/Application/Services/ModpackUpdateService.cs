@@ -22,6 +22,7 @@ public sealed class ModpackUpdateService : IModpackUpdateService
     private readonly ILogger<ModpackUpdateService> _logger;
 
     private readonly INotificationService _notifications;
+    private readonly IExtraModService _extraMods;
 
     public ModpackUpdateService(
         ICurseForgeService curseForgeService,
@@ -31,10 +32,12 @@ public sealed class ModpackUpdateService : IModpackUpdateService
         IServerProfileRepository profileRepository,
         IModLoaderInstallerService modLoaderInstaller,
         INotificationService notifications,
+        IExtraModService extraMods,
         AppDataPaths paths,
         ILogger<ModpackUpdateService> logger)
     {
         _notifications = notifications;
+        _extraMods = extraMods;
         _curseForgeService = curseForgeService;
         _settingsService = settingsService;
         _backupService = backupService;
@@ -49,13 +52,13 @@ public sealed class ModpackUpdateService : IModpackUpdateService
     {
         if (!profile.CurseForge.Enabled)
         {
-            return OperationResult<UpdateCheckResult>.Fail("CurseForge integration is disabled for this profile.");
+            return OperationResult<UpdateCheckResult>.Fail("CurseForge updates are off for this server. Turn them on under Updates.");
         }
 
         var apiKey = await _settingsService.GetCurseForgeApiKeyAsync(cancellationToken);
         if (string.IsNullOrWhiteSpace(apiKey))
         {
-            return OperationResult<UpdateCheckResult>.Fail("CurseForge API key is missing. Add it in Settings.");
+            return OperationResult<UpdateCheckResult>.Fail(await _settingsService.GetMissingApiKeyMessageAsync(cancellationToken));
         }
 
         var modpack = await _curseForgeService.ResolveModpackAsync(profile, cancellationToken);
@@ -147,7 +150,7 @@ public sealed class ModpackUpdateService : IModpackUpdateService
     {
         if (!profile.CurseForge.Enabled)
         {
-            return OperationResult<ModpackUpdateResult>.Fail("CurseForge integration is disabled for this profile.");
+            return OperationResult<ModpackUpdateResult>.Fail("CurseForge updates are off for this server. Turn them on under Updates.");
         }
 
         if (string.IsNullOrWhiteSpace(profile.ServerRootFolder))
@@ -160,7 +163,7 @@ public sealed class ModpackUpdateService : IModpackUpdateService
         var apiKey = await _settingsService.GetCurseForgeApiKeyAsync(cancellationToken);
         if (string.IsNullOrWhiteSpace(apiKey))
         {
-            return OperationResult<ModpackUpdateResult>.Fail("CurseForge API key is missing. Add it in Settings.");
+            return OperationResult<ModpackUpdateResult>.Fail(await _settingsService.GetMissingApiKeyMessageAsync(cancellationToken));
         }
 
         // Checked before stopping the server, so a full disk never leaves it offline for nothing.
@@ -174,29 +177,6 @@ public sealed class ModpackUpdateService : IModpackUpdateService
             }
         }
 
-        var runtime = _serverProcessService.GetRuntimeState(profile);
-        var wasRunning = runtime.Status is ServerStatus.Online or ServerStatus.Starting;
-        if (wasRunning)
-        {
-            if (!request.AllowStopRunningServer)
-            {
-                return OperationResult<ModpackUpdateResult>.Fail("Server must be stopped before updating.");
-            }
-
-            progress?.Report(new OperationProgress { Operation = "Update", Detail = "Stopping server", Percent = 2 });
-            var stop = await _serverProcessService.StopAsync(profile, new ServerStopOptions
-            {
-                WarningMessage = "Server update is starting. The server will restart when complete.",
-                ForceKillOnTimeout = profile.ForceKillOnStopTimeout,
-                Timeout = TimeSpan.FromSeconds(profile.StopTimeoutSeconds)
-            }, cancellationToken);
-            if (!stop.Success)
-            {
-                return OperationResult<ModpackUpdateResult>.Fail(stop.Message);
-            }
-        }
-
-        SetTransientState(profile, ServerStatus.Updating, "Updating");
         var updateRoot = Path.Combine(_paths.Temp, "updates", profile.Id.ToString("N"), Guid.NewGuid().ToString("N"));
         var downloads = Path.Combine(updateRoot, "downloads");
         var extracted = Path.Combine(updateRoot, "extracted");
@@ -206,24 +186,25 @@ public sealed class ModpackUpdateService : IModpackUpdateService
         Directory.CreateDirectory(stagingServer);
 
         string? rollbackFolder = null;
+        var wasRunning = false;
+        var stopped = false;
+        var restarted = false;
         try
         {
-            if (profile.CurseForge.BackupBeforeUpdate)
-            {
-                progress?.Report(new OperationProgress { Operation = "Update", Detail = "Creating pre-update backup", Percent = 5 });
-                var backup = await _backupService.CreateBackupAsync(profile, "Pre-update", progress, cancellationToken);
-                if (!backup.Success)
-                {
-                    return OperationResult<ModpackUpdateResult>.Fail($"Pre-update backup failed: {backup.Message}");
-                }
-            }
-
+            // Everything up to the file swap happens while the server keeps running: a failed download or a
+            // preview never takes it offline.
             var check = request.SelectedFile is not null
                 ? OperationResult<UpdateCheckResult>.Ok(new UpdateCheckResult { LatestFile = request.SelectedFile, UpdateAvailable = true })
                 : await CheckForUpdateAsync(profile, cancellationToken);
             if (!check.Success || check.Value?.LatestFile is null)
             {
                 return OperationResult<ModpackUpdateResult>.Fail(check.Message);
+            }
+
+            // Nothing to do: don't stop the server to reinstall the same version.
+            if (request.SelectedFile is null && profile.InstalledModpack is not null && !check.Value.UpdateAvailable)
+            {
+                return OperationResult<ModpackUpdateResult>.Ok(new ModpackUpdateResult { RollbackFolder = string.Empty }, check.Value.Message);
             }
 
             var selectedFile = check.Value.LatestFile;
@@ -300,9 +281,45 @@ public sealed class ModpackUpdateService : IModpackUpdateService
                 }, "Staging preview completed. No files were changed.");
             }
 
+            var runtime = _serverProcessService.GetRuntimeState(profile);
+            wasRunning = runtime.Status is ServerStatus.Online or ServerStatus.Starting;
+            if (wasRunning)
+            {
+                if (!request.AllowStopRunningServer)
+                {
+                    return OperationResult<ModpackUpdateResult>.Fail("Server must be stopped before updating.");
+                }
+
+                progress?.Report(new OperationProgress { Operation = "Update", Detail = "Stopping server", Percent = 70 });
+                var stop = await _serverProcessService.StopAsync(profile, new ServerStopOptions
+                {
+                    WarningMessage = "Server update is starting. The server will restart when complete.",
+                    ForceKillOnTimeout = profile.ForceKillOnStopTimeout,
+                    Timeout = TimeSpan.FromSeconds(profile.StopTimeoutSeconds)
+                }, cancellationToken);
+                if (!stop.Success)
+                {
+                    return OperationResult<ModpackUpdateResult>.Fail(stop.Message);
+                }
+
+                stopped = true;
+            }
+
+            SetTransientState(profile, ServerStatus.Updating, "Updating");
+            if (profile.CurseForge.BackupBeforeUpdate)
+            {
+                progress?.Report(new OperationProgress { Operation = "Update", Detail = "Creating pre-update backup", Percent = 72 });
+                var backup = await _backupService.CreateBackupAsync(profile, "Pre-update", progress, cancellationToken);
+                if (!backup.Success)
+                {
+                    return OperationResult<ModpackUpdateResult>.Fail($"Pre-update backup failed: {backup.Message}");
+                }
+            }
+
             rollbackFolder = CreateRollbackFolder(profile);
             progress?.Report(new OperationProgress { Operation = "Update", Detail = "Applying update", Percent = 75 });
             ApplyChanges(profile.ServerRootFolder, stagingServer, rollbackFolder, changes, profile, cancellationToken);
+            WritePackFileList(profile.ServerRootFolder, stagingServer);
             ConfigureStartupScriptIfPresent(profile, stagingServer);
             if (loaderInstall?.ServerJar is not null)
             {
@@ -326,10 +343,19 @@ public sealed class ModpackUpdateService : IModpackUpdateService
             profile.InstalledModpack = installed;
             await _profileRepository.SaveAsync(profile, cancellationToken);
 
+            // Mods added under Mods are not part of the pack: put them back (a Full update or a pack that
+            // replaced the mods folder removes them) and warn about version mismatches.
+            var extraModWarnings = _extraMods.RestoreInto(profile);
+            foreach (var warning in extraModWarnings)
+            {
+                _logger.LogWarning("Extra mod after update of {ServerName}: {Warning}", profile.ServerName, warning);
+            }
+
             if (request.RestartAfterUpdate || profile.CurseForge.RestartAfterUpdate || wasRunning)
             {
                 progress?.Report(new OperationProgress { Operation = "Update", Detail = "Starting server", Percent = 95 });
                 await _serverProcessService.StartAsync(profile, cancellationToken);
+                restarted = true;
             }
 
             progress?.Report(new OperationProgress { Operation = "Update", Detail = "Complete", Percent = 100 });
@@ -338,7 +364,7 @@ public sealed class ModpackUpdateService : IModpackUpdateService
                 InstalledVersion = installed,
                 RollbackFolder = rollbackFolder,
                 Changes = changes
-            }, "Server updated.");
+            }, extraModWarnings.Count == 0 ? "Server updated." : $"Server updated. {string.Join(" ", extraModWarnings)}");
         }
         catch (OperationCanceledException)
         {
@@ -361,6 +387,13 @@ public sealed class ModpackUpdateService : IModpackUpdateService
             if (finalState.Status == ServerStatus.Updating)
             {
                 SetTransientState(profile, ServerStatus.Offline, "Offline");
+            }
+
+            // The update stopped the server and then failed: bring it back on the files it had.
+            if (stopped && !restarted)
+            {
+                _logger.LogInformation("Starting {ServerName} again after the failed update", profile.ServerName);
+                await _serverProcessService.StartAsync(profile, CancellationToken.None);
             }
         }
     }
@@ -422,15 +455,30 @@ public sealed class ModpackUpdateService : IModpackUpdateService
             }
         }
 
-        if (profile.CurseForge.UpdateStrategy != UpdateStrategy.FullUpdate)
-        {
-            yield break;
-        }
-
+        // Files to remove. Mod jars carry their version in the name, so keeping files the new version dropped
+        // leaves two copies of a mod and the server refuses to start.
+        var previousPackFiles = ReadPackFileList(currentRoot);
+        var full = profile.CurseForge.UpdateStrategy == UpdateStrategy.FullUpdate;
         foreach (var currentFile in Directory.EnumerateFiles(currentRoot, "*", SearchOption.AllDirectories))
         {
             var relative = Path.GetRelativePath(currentRoot, currentFile);
-            if (!stagingRelative.Contains(relative) && !IsProtected(relative, profile))
+            if (stagingRelative.Contains(relative) || IsProtected(relative, profile) || IsKeptOnFullUpdate(currentRoot, relative))
+            {
+                continue;
+            }
+
+            var normalized = relative.Replace('\\', '/');
+            if (profile.ExtraMods.Any(mod => normalized.Equals($"mods/{mod.FileName}", StringComparison.OrdinalIgnoreCase)))
+            {
+                continue;
+            }
+            var removable = full ||
+                            // Safe: only what the previous version installed; files added by hand stay.
+                            (previousPackFiles?.Contains(normalized) ?? false) ||
+                            // No record yet (installed by an older version of the manager): stale mod jars only.
+                            (previousPackFiles is null && normalized.StartsWith("mods/", StringComparison.OrdinalIgnoreCase) &&
+                             normalized.EndsWith(".jar", StringComparison.OrdinalIgnoreCase) && normalized.Count(c => c == '/') == 1);
+            if (removable)
             {
                 yield return new FileChangePreview
                 {
@@ -441,6 +489,37 @@ public sealed class ModpackUpdateService : IModpackUpdateService
             }
         }
     }
+
+    /// <summary>Server-side data a full update must not delete even though the pack doesn't contain it.</summary>
+    private static bool IsKeptOnFullUpdate(string serverRoot, string relative)
+    {
+        var normalized = relative.Replace('\\', '/');
+        var keptFolders = Infrastructure.Backups.BackupService.WorldDirectories(serverRoot)
+            .Concat(["logs", "crash-reports", "local", "journeymap", "backups"]);
+        return keptFolders.Any(folder => normalized.StartsWith(folder + "/", StringComparison.OrdinalIgnoreCase)) ||
+               normalized.Equals(PackFileList, StringComparison.OrdinalIgnoreCase) ||
+               normalized.Equals("eula.txt", StringComparison.OrdinalIgnoreCase) ||
+               normalized.Equals("user_jvm_args.txt", StringComparison.OrdinalIgnoreCase) ||
+               normalized.Equals("server.properties", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>Records which files came from the pack, so the next update can tell them from files added by hand.</summary>
+    private const string PackFileList = ".manager-pack-files.txt";
+
+    private static HashSet<string>? ReadPackFileList(string serverRoot)
+    {
+        var path = Path.Combine(serverRoot, PackFileList);
+        return File.Exists(path)
+            ? File.ReadAllLines(path).Where(line => line.Length > 0).ToHashSet(StringComparer.OrdinalIgnoreCase)
+            : null;
+    }
+
+    private static void WritePackFileList(string serverRoot, string stagingRoot) =>
+        File.WriteAllLines(
+            Path.Combine(serverRoot, PackFileList),
+            Directory.EnumerateFiles(stagingRoot, "*", SearchOption.AllDirectories)
+                .Select(file => Path.GetRelativePath(stagingRoot, file).Replace('\\', '/'))
+                .Order(StringComparer.OrdinalIgnoreCase));
 
     private static void ApplyChanges(
         string currentRoot,

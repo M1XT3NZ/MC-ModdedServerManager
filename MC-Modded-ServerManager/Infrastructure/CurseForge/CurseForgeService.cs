@@ -735,7 +735,7 @@ public sealed partial class CurseForgeService : ICurseForgeService
     {
         var apiKey = await _settingsService.GetCurseForgeApiKeyAsync(cancellationToken);
         return string.IsNullOrWhiteSpace(apiKey)
-            ? OperationResult<string>.Fail("CurseForge API key is missing. Add it in Settings.")
+            ? OperationResult<string>.Fail(await _settingsService.GetMissingApiKeyMessageAsync(cancellationToken))
             : OperationResult<string>.Ok(apiKey);
     }
 
@@ -783,6 +783,91 @@ public sealed partial class CurseForgeService : ICurseForgeService
         }
 
         return OperationResult.Ok();
+    }
+
+    private const int ModClassId = 6;
+
+    public async Task<OperationResult<IReadOnlyList<CurseForgeModResult>>> SearchModsAsync(
+        string query, string? minecraftVersion, ModLoaderType loader, CancellationToken cancellationToken)
+    {
+        var apiKey = await GetRequiredApiKeyAsync(cancellationToken);
+        if (!apiKey.Success || apiKey.Value is null)
+        {
+            return OperationResult<IReadOnlyList<CurseForgeModResult>>.Fail(apiKey.Message);
+        }
+
+        // sortField 2 = popularity.
+        var url = $"/v1/mods/search?gameId={MinecraftGameId}&classId={ModClassId}&searchFilter={Uri.EscapeDataString(query.Trim())}&sortField=2&sortOrder=desc&pageSize=25";
+        if (!string.IsNullOrWhiteSpace(minecraftVersion))
+        {
+            url += $"&gameVersion={Uri.EscapeDataString(minecraftVersion)}";
+        }
+
+        if (ToCurseForgeModLoaderType(loader) is { } loaderId)
+        {
+            url += $"&modLoaderType={loaderId}";
+        }
+
+        try
+        {
+            var page = await GetAsync<CurseForgeResponse<List<ModDto>>>(url, apiKey.Value, cancellationToken);
+            return OperationResult<IReadOnlyList<CurseForgeModResult>>.Ok(page.Data.Select(mod => new CurseForgeModResult
+            {
+                ProjectId = mod.Id,
+                Name = mod.Name ?? string.Empty,
+                Summary = mod.Summary ?? string.Empty,
+                Author = mod.Authors?.FirstOrDefault()?.Name ?? string.Empty,
+                DownloadCount = (long)mod.DownloadCount,
+                WebsiteUrl = mod.Links?.WebsiteUrl ?? string.Empty
+            }).ToList());
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return OperationResult<IReadOnlyList<CurseForgeModResult>>.Fail($"CurseForge search failed: {ex.Message}", ex);
+        }
+    }
+
+    public async Task<OperationResult<IReadOnlyList<CurseForgeModpackFile>>> GetModFilesAsync(
+        int projectId, string? minecraftVersion, ModLoaderType loader, CancellationToken cancellationToken)
+    {
+        var apiKey = await GetRequiredApiKeyAsync(cancellationToken);
+        if (!apiKey.Success || apiKey.Value is null)
+        {
+            return OperationResult<IReadOnlyList<CurseForgeModpackFile>>.Fail(apiKey.Message);
+        }
+
+        try
+        {
+            var query = BuildFilesQuery(new CurseForgeModpackSettings { MinecraftVersion = minecraftVersion ?? string.Empty, ModLoader = loader }, 50, 0);
+            var page = await GetAsync<CurseForgeResponse<List<FileDto>>>($"/v1/mods/{projectId}/files?{query}", apiKey.Value, cancellationToken);
+            return OperationResult<IReadOnlyList<CurseForgeModpackFile>>.Ok(page.Data
+                .Select(file => MapFile(projectId, file))
+                .OrderByDescending(file => file.FileDate)
+                .ToList());
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return OperationResult<IReadOnlyList<CurseForgeModpackFile>>.Fail($"Failed to fetch the mod's files: {ex.Message}", ex);
+        }
+    }
+
+    public async Task<OperationResult<string>> GetModNameAsync(int projectId, CancellationToken cancellationToken)
+    {
+        var apiKey = await GetRequiredApiKeyAsync(cancellationToken);
+        if (!apiKey.Success || apiKey.Value is null)
+        {
+            return OperationResult<string>.Fail(apiKey.Message);
+        }
+
+        try
+        {
+            var mod = await GetAsync<CurseForgeResponse<ModDto>>($"/v1/mods/{projectId}", apiKey.Value, cancellationToken);
+            return OperationResult<string>.Ok(mod.Data.Name ?? $"project {projectId}");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return OperationResult<string>.Fail(ex.Message, ex);
+        }
     }
 
     private static CurseForgeModpack MapMod(ModDto dto) => new()
@@ -992,6 +1077,13 @@ public sealed partial class CurseForgeService : ICurseForgeService
         public string? Slug { get; set; }
         public string? Summary { get; set; }
         public ModLinksDto? Links { get; set; }
+        public double DownloadCount { get; set; }
+        public List<AuthorDto>? Authors { get; set; }
+    }
+
+    private sealed class AuthorDto
+    {
+        public string? Name { get; set; }
     }
 
     private sealed class ModLinksDto

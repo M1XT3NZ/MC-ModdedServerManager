@@ -1,3 +1,4 @@
+using MC_Modded_ServerManager.Core.Enums;
 using System.IO;
 using System.IO.Compression;
 using MC_Modded_ServerManager.Core.Interfaces;
@@ -13,14 +14,24 @@ public sealed class BackupService : IBackupService
     private readonly LiteDbContext _context;
     private readonly AppDataPaths _paths;
     private readonly INotificationService _notifications;
+    private readonly IServerProcessService _processes;
+    private readonly ILogService _logs;
     private readonly ILogger<BackupService> _logger;
     private readonly object _gate = new();
 
-    public BackupService(LiteDbContext context, AppDataPaths paths, INotificationService notifications, ILogger<BackupService> logger)
+    public BackupService(
+        LiteDbContext context,
+        AppDataPaths paths,
+        INotificationService notifications,
+        IServerProcessService processes,
+        ILogService logs,
+        ILogger<BackupService> logger)
     {
         _context = context;
         _paths = paths;
         _notifications = notifications;
+        _processes = processes;
+        _logs = logs;
         _logger = logger;
     }
 
@@ -30,7 +41,21 @@ public sealed class BackupService : IBackupService
         IProgress<OperationProgress>? progress,
         CancellationToken cancellationToken)
     {
-        var result = await CreateBackupCoreAsync(profile, reason, progress, cancellationToken);
+        // A running server keeps writing region files; pause its saving so the backup is consistent.
+        var paused = await PauseSavingAsync(profile, progress, cancellationToken);
+        OperationResult<BackupEntry> result;
+        try
+        {
+            result = await CreateBackupCoreAsync(profile, reason, progress, cancellationToken);
+        }
+        finally
+        {
+            if (paused)
+            {
+                await _processes.SendCommandAsync(profile, "save-on", CancellationToken.None);
+            }
+        }
+
         if (!result.Success)
         {
             _notifications.Notify(NotificationKind.Backup, $"⚠️ **{profile.ServerName}**: {reason} backup failed. {result.Message}");
@@ -46,6 +71,52 @@ public sealed class BackupService : IBackupService
         }
 
         return result;
+    }
+
+    /// <summary>
+    /// On a running server: "save-off" then "save-all flush", waiting until the world is written. Returns true when
+    /// saving was paused (and must be turned back on with "save-on").
+    /// </summary>
+    private async Task<bool> PauseSavingAsync(ServerProfile profile, IProgress<OperationProgress>? progress, CancellationToken cancellationToken)
+    {
+        if (_processes.GetRuntimeState(profile).Status != ServerStatus.Online)
+        {
+            return false;
+        }
+
+        progress?.Report(new OperationProgress { Operation = "Backup", Detail = "Saving the world", Percent = 0 });
+        var saved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void OnLog(object? sender, ServerLogEntry entry)
+        {
+            if (entry.ServerId == profile.Id && entry.Message.Contains("Saved the game", StringComparison.OrdinalIgnoreCase))
+            {
+                saved.TrySetResult();
+            }
+        }
+
+        _logs.LogReceived += OnLog;
+        try
+        {
+            var off = await _processes.SendCommandAsync(profile, "save-off", cancellationToken);
+            if (!off.Success)
+            {
+                _logger.LogWarning("Could not pause saving on {ServerName} for a backup: {Message}", profile.ServerName, off.Message);
+                return false;
+            }
+
+            var flush = await _processes.SendCommandAsync(profile, "save-all flush", cancellationToken);
+            // RCON answers once the save is done; the console reports it in the log.
+            if (!(flush.Success && flush.Message.Contains("Saved the game", StringComparison.OrdinalIgnoreCase)))
+            {
+                await Task.WhenAny(saved.Task, Task.Delay(TimeSpan.FromSeconds(60), cancellationToken));
+            }
+
+            return true;
+        }
+        finally
+        {
+            _logs.LogReceived -= OnLog;
+        }
     }
 
     /// <summary>Copies a finished backup to the profile's second folder (another drive or a network share).</summary>
@@ -107,7 +178,8 @@ public sealed class BackupService : IBackupService
         ServerProfile profile,
         string reason,
         IProgress<OperationProgress>? progress,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool enforceRetention = true)
     {
         if (string.IsNullOrWhiteSpace(profile.ServerRootFolder) || !Directory.Exists(profile.ServerRootFolder))
         {
@@ -161,6 +233,7 @@ public sealed class BackupService : IBackupService
 
             progress?.Report(new OperationProgress { Operation = "Backup", Detail = "Creating zip archive", Percent = 0 });
 
+            var skipped = new List<string>();
             await Task.Run(() =>
             {
                 using var archive = ZipFile.Open(backupPath, ZipArchiveMode.Create);
@@ -169,7 +242,21 @@ public sealed class BackupService : IBackupService
                     cancellationToken.ThrowIfCancellationRequested();
                     var file = files[i];
                     var relative = Path.GetRelativePath(profile.ServerRootFolder, file).Replace('\\', '/');
-                    archive.CreateEntryFromFile(file, relative, CompressionLevel.Optimal);
+                    try
+                    {
+                        // Shared read: the server may still have the file open.
+                        using var source = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                        var zipEntry = archive.CreateEntry(relative, CompressionLevel.Optimal);
+                        zipEntry.LastWriteTime = File.GetLastWriteTime(file);
+                        using var target = zipEntry.Open();
+                        source.CopyTo(target);
+                    }
+                    catch (IOException ex)
+                    {
+                        _logger.LogWarning(ex, "Backup of {ServerName} skipped {File}", profile.ServerName, relative);
+                        skipped.Add(relative);
+                    }
+
                     progress?.Report(new OperationProgress
                     {
                         Operation = "Backup",
@@ -193,8 +280,14 @@ public sealed class BackupService : IBackupService
                 _context.Backups.Upsert(entry);
             }
 
-            await EnforceRetentionAsync(profile, cancellationToken);
-            return OperationResult<BackupEntry>.Ok(entry, "Backup created.");
+            if (enforceRetention)
+            {
+                await EnforceRetentionAsync(profile, cancellationToken);
+            }
+
+            return OperationResult<BackupEntry>.Ok(entry, skipped.Count == 0
+                ? "Backup created."
+                : $"Backup created, but {skipped.Count} file(s) could not be read and are missing: {string.Join(", ", skipped.Take(5))}{(skipped.Count > 5 ? ", ..." : string.Empty)}");
         }
         catch (OperationCanceledException)
         {
@@ -238,6 +331,18 @@ public sealed class BackupService : IBackupService
             return OperationResult.Fail("Server root folder does not exist.");
         }
 
+        if (_processes.GetRuntimeState(profile).Status is not (ServerStatus.Offline or ServerStatus.Crashed))
+        {
+            return OperationResult.Fail("Stop the server before restoring a backup.");
+        }
+
+        // Keep the current state first. Retention is skipped so it can't delete the backup being restored.
+        var safety = await CreateBackupCoreAsync(profile, "Before restore", progress, cancellationToken, enforceRetention: false);
+        if (!safety.Success)
+        {
+            return OperationResult.Fail($"Not restored: the backup of the current state failed ({safety.Message}).");
+        }
+
         var staging = Path.Combine(_paths.Temp, "restore", profile.Id.ToString("N"), Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(staging);
 
@@ -247,6 +352,23 @@ public sealed class BackupService : IBackupService
             await Task.Run(() => ZipFile.ExtractToDirectory(backup.FilePath, staging), cancellationToken);
 
             var extractedFiles = Directory.EnumerateFiles(staging, "*", SearchOption.AllDirectories).ToList();
+            foreach (var file in extractedFiles)
+            {
+                ValidateRelativePath(Path.GetRelativePath(staging, file));
+            }
+
+            // Replace each world in the backup as a whole: copying over it would keep region files created
+            // after the backup and mix two points in time.
+            foreach (var world in WorldDirectories(profile.ServerRootFolder))
+            {
+                var current = Path.Combine(profile.ServerRootFolder, world);
+                if (Directory.Exists(Path.Combine(staging, world)) && Directory.Exists(current))
+                {
+                    progress?.Report(new OperationProgress { Operation = "Restore", Detail = $"Removing current {world}", Percent = 10 });
+                    Directory.Delete(current, recursive: true);
+                }
+            }
+
             for (var i = 0; i < extractedFiles.Count; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -264,7 +386,7 @@ public sealed class BackupService : IBackupService
                 });
             }
 
-            return OperationResult.Ok("Backup restored.");
+            return OperationResult.Ok($"Backup restored. The previous state was saved as {Path.GetFileName(safety.Value?.FilePath)}.");
         }
         catch (InvalidDataException ex)
         {
@@ -320,16 +442,41 @@ public sealed class BackupService : IBackupService
         return Task.CompletedTask;
     }
 
+    /// <summary>
+    /// The world folders: level-name from server.properties (default "world") plus the Bukkit-style
+    /// _nether/_the_end folders. The server's own "backups" folder is left out (backup mods fill it with archives).
+    /// </summary>
+    public static IReadOnlyList<string> WorldDirectories(string serverRoot)
+    {
+        var levelName = "world";
+        var properties = Path.Combine(serverRoot, "server.properties");
+        if (File.Exists(properties))
+        {
+            var line = File.ReadLines(properties).FirstOrDefault(l => l.TrimStart().StartsWith("level-name=", StringComparison.OrdinalIgnoreCase));
+            var value = line?[(line.IndexOf('=') + 1)..].Trim();
+            if (!string.IsNullOrWhiteSpace(value) && value.IndexOfAny(Path.GetInvalidPathChars()) < 0 && !Path.IsPathRooted(value) && !value.Contains(".."))
+            {
+                levelName = value;
+            }
+        }
+
+        return new[] { levelName, levelName + "_nether", levelName + "_the_end", "world", "world_nether", "world_the_end" }
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
     private IEnumerable<string> CollectBackupFiles(ServerProfile profile)
     {
-        foreach (var directoryName in ProtectedServerPaths.AlwaysProtectedDirectories)
+        foreach (var directoryName in WorldDirectories(profile.ServerRootFolder))
         {
             var directory = Path.Combine(profile.ServerRootFolder, directoryName);
             if (Directory.Exists(directory))
             {
                 foreach (var file in Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories))
                 {
-                    if (!ShouldExclude(file, profile))
+                    // session.lock is held by the running server and must not come back on restore.
+                    if (!ShouldExclude(file, profile) &&
+                        !Path.GetFileName(file).Equals("session.lock", StringComparison.OrdinalIgnoreCase))
                     {
                         yield return file;
                     }

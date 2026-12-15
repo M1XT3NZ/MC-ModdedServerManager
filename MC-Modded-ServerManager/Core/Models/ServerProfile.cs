@@ -16,6 +16,12 @@ public sealed class ServerProfile
     public string AdditionalServerArguments { get; set; } = "nogui";
     public string WorkingDirectory { get; set; } = string.Empty;
     public bool UseStartupScript { get; set; }
+
+    /// <summary>
+    /// The start script's user_jvm_args.txt follows the memory set here. False until the first start, which adopts
+    /// sizes already in the file instead of overwriting them.
+    /// </summary>
+    public bool MemoryManagedInArgsFile { get; set; }
     public bool AutoStart { get; set; }
     public bool AutoRestartOnCrash { get; set; } = true;
     public bool ForceKillOnStopTimeout { get; set; } = false;
@@ -26,6 +32,9 @@ public sealed class ServerProfile
     public RestartSchedule RestartSchedule { get; set; } = new();
     public AdminMessageSettings AdminMessages { get; set; } = new();
     public InstalledModpackVersion? InstalledModpack { get; set; }
+
+    /// <summary>Mods added on top of the modpack; kept (and put back) through modpack updates.</summary>
+    public List<ExtraMod> ExtraMods { get; set; } = new();
 
     /// <summary>The user hid the dashboard setup checklist for this server.</summary>
     public bool SetupChecklistDismissed { get; set; }
@@ -77,4 +86,25 @@ public sealed class ServerRuntimeState
         ? "Unknown"
         : $"{OnlinePlayers} / {(MaxPlayers?.ToString() ?? "?")}";
     public TimeSpan Uptime => StartedAt is null ? TimeSpan.Zero : DateTimeOffset.UtcNow - StartedAt.Value;
+}
+
+/// <summary>A mod added to a server by hand or from CurseForge, on top of its modpack.</summary>
+public sealed class ExtraMod
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public string Name { get; set; } = string.Empty;
+
+    /// <summary>Jar file name in the server's mods folder (and in the manager's copy of it).</summary>
+    public string FileName { get; set; } = string.Empty;
+
+    /// <summary>Set for mods added from CurseForge.</summary>
+    public int? ProjectId { get; set; }
+    public int? FileId { get; set; }
+    public string Version { get; set; } = string.Empty;
+
+    /// <summary>Minecraft versions the CurseForge file is made for, to warn after a pack moves to another version.</summary>
+    public List<string> GameVersions { get; set; } = new();
+    public DateTimeOffset AddedAt { get; set; } = DateTimeOffset.UtcNow;
+
+    public string Source => ProjectId is null ? "Added jar" : "CurseForge";
 }

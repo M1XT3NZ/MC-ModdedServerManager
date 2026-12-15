@@ -36,7 +36,8 @@ public static class AppHost
                     .WriteTo.File(
                         Path.Combine(logDirectory, "app-.log"),
                         rollingInterval: RollingInterval.Day,
-                        retainedFileCountLimit: 14,
+                        // Old files are removed by the "Keep logs for" setting once settings are loaded.
+                        retainedFileCountLimit: null,
                         shared: true);
             })
             .ConfigureServices((_, services) =>
@@ -75,6 +76,7 @@ public static class AppHost
                 services.AddSingleton<INotificationService>(provider => provider.GetRequiredService<DiscordNotificationService>());
                 services.AddSingleton<IBackupService, BackupService>();
                 services.AddSingleton<ICurseForgeService, CurseForgeService>();
+                services.AddSingleton<IExtraModService, ExtraModService>();
                 services.AddSingleton<IModpackUpdateService, ModpackUpdateService>();
                 services.AddSingleton<IAdminMessageService, AdminMessageService>();
                 services.AddSingleton<IRestartSchedulerService, RestartSchedulerService>();
@@ -82,6 +84,7 @@ public static class AppHost
                 services.AddHostedService(provider => (AdminMessageService)provider.GetRequiredService<IAdminMessageService>());
                 services.AddHostedService(provider => provider.GetRequiredService<DiscordNotificationService>());
                 services.AddHostedService(provider => (RestartSchedulerService)provider.GetRequiredService<IRestartSchedulerService>());
+                services.AddHostedService<ModpackUpdateCheckService>();
 
                 services.AddSingleton<MainViewModel>();
                 services.AddSingleton<MainWindow>();

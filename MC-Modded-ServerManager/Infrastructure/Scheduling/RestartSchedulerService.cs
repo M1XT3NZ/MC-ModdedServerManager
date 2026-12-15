@@ -14,7 +14,11 @@ public sealed class RestartSchedulerService : BackgroundService, IRestartSchedul
     private readonly IModpackUpdateService _modpackUpdateService;
     private readonly IAdminMessageService _adminMessageService;
     private readonly ILogger<RestartSchedulerService> _logger;
-    private readonly Dictionary<Guid, DateTimeOffset> _lastRestartRun = new();
+    /// <summary>
+    /// The restart each server is waiting for. <see cref="GetNextRestartAsync"/> always returns a future time
+    /// (a time that has just passed rolls over to tomorrow), so the due restart is remembered here.
+    /// </summary>
+    private readonly Dictionary<Guid, DateTimeOffset> _plannedRestart = new();
     private readonly HashSet<string> _sentWarnings = new(StringComparer.OrdinalIgnoreCase);
 
     public RestartSchedulerService(
@@ -36,17 +40,21 @@ public sealed class RestartSchedulerService : BackgroundService, IRestartSchedul
     public Task<DateTimeOffset?> GetNextRestartAsync(ServerProfile profile, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        return Task.FromResult(NextRestart(profile, _serverProcessService.GetRuntimeState(profile), DateTimeOffset.Now));
+    }
+
+    /// <summary>The next scheduled restart after <paramref name="now"/>, or null when none is scheduled.</summary>
+    public static DateTimeOffset? NextRestart(ServerProfile profile, ServerRuntimeState state, DateTimeOffset now)
+    {
         if (!profile.RestartSchedule.Enabled)
         {
-            return Task.FromResult<DateTimeOffset?>(null);
+            return null;
         }
 
-        var now = DateTimeOffset.Now;
         var candidates = new List<DateTimeOffset>();
-
         foreach (var daily in profile.RestartSchedule.DailyRestartTimes)
         {
-            if (!TimeSpan.TryParse(daily, out var time))
+            if (!ScheduleTime.TryParse(daily, out var time))
             {
                 continue;
             }
@@ -62,7 +70,6 @@ public sealed class RestartSchedulerService : BackgroundService, IRestartSchedul
 
         if (profile.RestartSchedule.RestartEveryXHoursEnabled)
         {
-            var state = _serverProcessService.GetRuntimeState(profile);
             var anchor = state.StartedAt?.ToLocalTime() ?? now;
             var interval = TimeSpan.FromHours(Math.Max(1, profile.RestartSchedule.RestartEveryHours));
             var candidate = anchor;
@@ -74,7 +81,7 @@ public sealed class RestartSchedulerService : BackgroundService, IRestartSchedul
             candidates.Add(candidate);
         }
 
-        return Task.FromResult<DateTimeOffset?>(candidates.Count == 0 ? null : candidates.Min());
+        return candidates.Count == 0 ? null : candidates.Min();
     }
 
     public async Task<OperationResult> RunRestartSequenceAsync(ServerProfile profile, string reason, CancellationToken cancellationToken)
@@ -109,7 +116,9 @@ public sealed class RestartSchedulerService : BackgroundService, IRestartSchedul
             }
         }
 
-        if (profile.RestartSchedule.CheckForUpdatesBeforeRestart && profile.CurseForge.Enabled)
+        if ((profile.RestartSchedule.CheckForUpdatesBeforeRestart ||
+             profile.CurseForge.UpdateMode == ModpackUpdateMode.CheckBeforeScheduledRestart) &&
+            profile.CurseForge.Enabled)
         {
             var check = await _modpackUpdateService.CheckForUpdateAsync(profile, cancellationToken);
             if (check.Success && check.Value?.UpdateAvailable == true)
@@ -166,21 +175,47 @@ public sealed class RestartSchedulerService : BackgroundService, IRestartSchedul
     {
         if (!profile.RestartSchedule.Enabled)
         {
+            _plannedRestart.Remove(profile.Id);
             return;
+        }
+
+        var now = DateTimeOffset.Now;
+        if (_plannedRestart.TryGetValue(profile.Id, out var due) && now >= due)
+        {
+            _plannedRestart.Remove(profile.Id);
+            // A restart missed by more than a few minutes (PC asleep, manager closed) is skipped, not run late.
+            if (now - due < TimeSpan.FromMinutes(5))
+            {
+                var result = await RunRestartSequenceAsync(profile, "Scheduled restart", cancellationToken);
+                if (result.Success)
+                {
+                    _logger.LogInformation("Scheduled restart of {ServerName}: {Message}", profile.ServerName, result.Message);
+                }
+                else
+                {
+                    _logger.LogWarning("Scheduled restart of {ServerName} failed: {Message}", profile.ServerName, result.Message);
+                }
+            }
+
+            now = DateTimeOffset.Now;
         }
 
         var next = await GetNextRestartAsync(profile, cancellationToken);
         if (next is null)
         {
+            _plannedRestart.Remove(profile.Id);
             return;
         }
 
-        var now = DateTimeOffset.Now;
+        // Re-planned on every pass, so schedule edits apply until the moment the restart is due.
+        _plannedRestart[profile.Id] = next.Value;
         foreach (var warning in profile.RestartSchedule.Warnings.OrderByDescending(warning => warning.SecondsBeforeRestart))
         {
             var warningAt = next.Value.AddSeconds(-warning.SecondsBeforeRestart);
             var key = $"{profile.Id:N}:{next.Value.UtcDateTime:O}:{warning.SecondsBeforeRestart}";
-            if (now >= warningAt && now < next.Value && _sentWarnings.Add(key))
+            // Only warnings whose moment just arrived: starting the manager 10 minutes before a restart must not
+            // send the 30, 15 and 10 minute warnings all at once.
+            if (now >= warningAt && now - warningAt < TimeSpan.FromSeconds(90) && now < next.Value && _sentWarnings.Add(key))
             {
                 await _adminMessageService.BroadcastAsync(
                     profile,
@@ -189,25 +224,17 @@ public sealed class RestartSchedulerService : BackgroundService, IRestartSchedul
             }
         }
 
-        if (now >= next.Value && now - next.Value < TimeSpan.FromSeconds(60))
-        {
-            if (_lastRestartRun.TryGetValue(profile.Id, out var lastRun) && Math.Abs((lastRun - next.Value).TotalSeconds) < 60)
-            {
-                return;
-            }
-
-            _lastRestartRun[profile.Id] = next.Value;
-            await RunRestartSequenceAsync(profile, "Scheduled restart", cancellationToken);
-        }
     }
 
     private static string FormatDuration(TimeSpan duration)
     {
         if (duration.TotalMinutes >= 1)
         {
-            return $"{Math.Round(duration.TotalMinutes)} minutes";
+            var minutes = Math.Round(duration.TotalMinutes);
+            return minutes == 1 ? "1 minute" : $"{minutes} minutes";
         }
 
-        return $"{Math.Round(duration.TotalSeconds)} seconds";
+        var seconds = Math.Round(duration.TotalSeconds);
+        return seconds == 1 ? "1 second" : $"{seconds} seconds";
     }
 }

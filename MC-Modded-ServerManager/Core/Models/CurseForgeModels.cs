@@ -122,3 +122,21 @@ public sealed class FileChangePreview
     public long? ExistingLength { get; set; }
     public long? NewLength { get; set; }
 }
+
+/// <summary>A mod found by a CurseForge search.</summary>
+public sealed class CurseForgeModResult
+{
+    public int ProjectId { get; set; }
+    public string Name { get; set; } = string.Empty;
+    public string Summary { get; set; } = string.Empty;
+    public string Author { get; set; } = string.Empty;
+    public long DownloadCount { get; set; }
+    public string WebsiteUrl { get; set; } = string.Empty;
+
+    public string DownloadsText => DownloadCount switch
+    {
+        >= 1_000_000 => $"{DownloadCount / 1_000_000d:0.#}M downloads",
+        >= 1_000 => $"{DownloadCount / 1_000d:0.#}K downloads",
+        _ => $"{DownloadCount} downloads"
+    };
+}

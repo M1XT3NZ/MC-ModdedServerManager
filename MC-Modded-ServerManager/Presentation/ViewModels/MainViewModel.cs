@@ -11,6 +11,7 @@ using MC_Modded_ServerManager.Core.Interfaces;
 using MC_Modded_ServerManager.Core.Models;
 using MC_Modded_ServerManager.Infrastructure.Minecraft;
 using MC_Modded_ServerManager.Infrastructure.Networking;
+using MC_Modded_ServerManager.Infrastructure.Scheduling;
 using MC_Modded_ServerManager.Infrastructure.Storage;
 using MC_Modded_ServerManager.Infrastructure.Updates;
 using MC_Modded_ServerManager.Infrastructure.Windows;
@@ -162,7 +163,11 @@ public sealed partial class MainViewModel : ObservableObject
     private string logFilter = string.Empty;
 
     [ObservableProperty]
-    private string latestUpdateMessage = "No update check has run.";
+    private string latestUpdateMessage = string.Empty;
+
+    /// <summary>The last check for this server found a newer modpack version; highlights "Update now".</summary>
+    [ObservableProperty]
+    private bool isModpackUpdateAvailable;
 
     [ObservableProperty]
     private DateTimeOffset? nextRestart;
@@ -180,9 +185,13 @@ public sealed partial class MainViewModel : ObservableObject
     public ObservableCollection<AdminMessageTemplate> AdminMessageTemplates { get; } = new();
 
     /// <summary>The selected profile's daily restart times as "04:00, 16:00".</summary>
+    /// <summary>What the user typed in "Daily at", kept as typed so separators don't vanish mid-edit.</summary>
+    private string? _dailyRestartTimesInput;
+
     public string DailyRestartTimesText
     {
-        get => SelectedProfile is null ? string.Empty : string.Join(", ", SelectedProfile.RestartSchedule.DailyRestartTimes);
+        get => _dailyRestartTimesInput ??
+               (SelectedProfile is null ? string.Empty : string.Join(", ", SelectedProfile.RestartSchedule.DailyRestartTimes));
         set
         {
             if (SelectedProfile is null)
@@ -190,12 +199,33 @@ public sealed partial class MainViewModel : ObservableObject
                 return;
             }
 
-            SelectedProfile.RestartSchedule.DailyRestartTimes = (value ?? string.Empty)
-                .Split([',', ';', ' '], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                .ToList();
-            OnPropertyChanged();
+            // No change notification for this property here: re-formatting while typing would eat the comma.
+            _dailyRestartTimesInput = value ?? string.Empty;
+            var parts = _dailyRestartTimesInput.Split([',', ';', ' '], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            var valid = new List<string>();
+            var invalid = new List<string>();
+            foreach (var part in parts)
+            {
+                if (ScheduleTime.TryParse(part, out var time))
+                {
+                    valid.Add(ScheduleTime.Format(time));
+                }
+                else
+                {
+                    invalid.Add(part);
+                }
+            }
+
+            SelectedProfile.RestartSchedule.DailyRestartTimes = valid.Distinct().Order().ToList();
+            DailyRestartTimesError = invalid.Count == 0
+                ? string.Empty
+                : $"Not a time of day: {string.Join(", ", invalid)}. Use 24-hour times like 04:00 or 16:30.";
+            _ = RefreshNextRestartAsync();
         }
     }
+
+    [ObservableProperty]
+    private string dailyRestartTimesError = string.Empty;
 
     public ObservableCollection<ServerProfile> Profiles { get; } = new();
 
@@ -208,6 +238,9 @@ public sealed partial class MainViewModel : ObservableObject
     public string AppVersion { get; } = typeof(MainViewModel).Assembly.GetName().Version?.ToString(3) ?? "1.0.0";
     public ObservableCollection<ServerLogEntry> Logs { get; } = new();
     public ObservableCollection<ServerLogEntry> ActivityFeed { get; } = new();
+
+    /// <summary>The dashboard console: every line, independent of the Logs page's search and kind filter.</summary>
+    public ObservableCollection<ServerLogEntry> ConsoleLines { get; } = new();
     public ObservableCollection<BackupEntry> Backups { get; } = new();
     public ObservableCollection<FileChangePreview> UpdatePreview { get; } = new();
     public string ManualDownloadsDirectory => _paths.ManualDownloads;
@@ -215,7 +248,8 @@ public sealed partial class MainViewModel : ObservableObject
     public Array ReleaseTypes { get; } = Enum.GetValues<CurseForgeReleaseType>();
     public Array ModLoaders { get; } = Enum.GetValues<ModLoaderType>();
     public Array UpdateModes { get; } = Enum.GetValues<ModpackUpdateMode>();
-    public Array UpdateStrategies { get; } = Enum.GetValues<UpdateStrategy>();
+    // StagingPreview is what "Preview Changes" uses; as the saved strategy, "Update now" would never apply anything.
+    public UpdateStrategy[] UpdateStrategies { get; } = [UpdateStrategy.SafeUpdate, UpdateStrategy.FullUpdate];
 
     private readonly INotificationService _notifications;
     private readonly AppUpdateService _appUpdates;
@@ -275,6 +309,8 @@ public sealed partial class MainViewModel : ObservableObject
     /// <summary>Firewall rule state per port; asking netsh on every checklist refresh would be slow.</summary>
     private readonly Dictionary<int, bool?> _firewallCache = new();
 
+    private readonly IExtraModService _extraMods;
+
     public MainViewModel(
         IServerProfileRepository profileRepository,
         ISettingsService settingsService,
@@ -288,9 +324,11 @@ public sealed partial class MainViewModel : ObservableObject
         IStartupRegistrationService startupRegistration,
         INotificationService notifications,
         AppUpdateService appUpdates,
+        IExtraModService extraMods,
         AppDataPaths paths,
         ILogger<MainViewModel> logger)
     {
+        _extraMods = extraMods;
         _appUpdates = appUpdates;
         _startupRegistration = startupRegistration;
         _notifications = notifications;
@@ -317,7 +355,15 @@ public sealed partial class MainViewModel : ObservableObject
         };
 
         _uptimeTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(30) };
-        _uptimeTimer.Tick += (_, _) => UpdateRuntimeTexts();
+        _uptimeTimer.Tick += (_, _) =>
+        {
+            UpdateRuntimeTexts();
+            // Move on to the following restart once the shown one has passed.
+            if (NextRestart is { } next && next <= DateTimeOffset.Now)
+            {
+                _ = RefreshNextRestartAsync();
+            }
+        };
         _uptimeTimer.Start();
     }
 
@@ -343,6 +389,8 @@ public sealed partial class MainViewModel : ObservableObject
     public async Task LoadAsync()
     {
         Settings = await _settingsService.GetAsync(CancellationToken.None);
+        var keepDays = Math.Max(1, Settings.LogRetentionDays);
+        _ = Task.Run(() => DeleteOldAppLogs(_paths.Logs, keepDays));
         var profiles = (await _profileRepository.GetAllAsync(CancellationToken.None)).ToList();
         await RemoveLegacyPlaceholderProfileAsync(profiles);
         Profiles.Clear();
@@ -523,11 +571,20 @@ public sealed partial class MainViewModel : ObservableObject
     {
         SelectedServerItem = ServerItems.FirstOrDefault(item => ReferenceEquals(item.Profile, value));
         Logs.Clear();
+        ConsoleLines.Clear();
         ActivityFeed.Clear();
+        // The last update check belonged to the previous server.
+        LatestUpdateMessage = string.Empty;
+        IsModpackUpdateAvailable = false;
         Backups.Clear();
         UpdatePreview.Clear();
+        ModSearchResults.Clear();
+        ModsMessage = string.Empty;
+        RefreshExtraMods();
         RestartWarnings.Clear();
         AdminMessageTemplates.Clear();
+        _dailyRestartTimesInput = null;
+        DailyRestartTimesError = string.Empty;
         OnPropertyChanged(nameof(DailyRestartTimesText));
         AddRestartWarningCommand.NotifyCanExecuteChanged();
         AddAdminMessageTemplateCommand.NotifyCanExecuteChanged();
@@ -655,7 +712,7 @@ public sealed partial class MainViewModel : ObservableObject
 
         if (!HasCurseForgeApiKey)
         {
-            SelectedTabIndex = 6;
+            SelectedTabIndex = 7;
             StatusMessage = "Add your CurseForge API key first.";
             return;
         }
@@ -897,6 +954,30 @@ public sealed partial class MainViewModel : ObservableObject
 
         await Avalonia.Input.Platform.ClipboardExtensions.SetTextAsync(clipboard, text);
         StatusMessage = $"Copied {text}";
+    }
+
+    /// <summary>Applies "Keep logs for (days)" to the manager's own log files.</summary>
+    private static void DeleteOldAppLogs(string folder, int keepDays)
+    {
+        var cutoff = DateTime.Now.AddDays(-keepDays);
+        try
+        {
+            foreach (var file in new DirectoryInfo(folder).EnumerateFiles("app-*.log").Where(file => file.LastWriteTime < cutoff))
+            {
+                try
+                {
+                    file.Delete();
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // In use or locked; next start.
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Folder unavailable; nothing to clean.
+        }
     }
 
     private void StartAppUpdateChecks()
@@ -1185,11 +1266,71 @@ public sealed partial class MainViewModel : ObservableObject
             return;
         }
 
+        var problem = ValidateForSave(SelectedProfile);
+        if (problem is not null)
+        {
+            StatusMessage = $"Not saved: {problem}";
+            await DialogService.InfoAsync("Can't save yet", problem);
+            return;
+        }
+
+        SelectedProfile.ServerName = SelectedProfile.ServerName.Trim();
         await _profileRepository.SaveAsync(SelectedProfile, CancellationToken.None);
         RefreshServerItem(SelectedProfile);
         await RefreshNextRestartAsync();
         RefreshSetupSteps();
         StatusMessage = "Profile saved.";
+    }
+
+    /// <summary>Null when the profile can be saved, otherwise what to fix.</summary>
+    private string? ValidateForSave(ServerProfile profile)
+    {
+        if (string.IsNullOrWhiteSpace(profile.ServerName))
+        {
+            return "Give the server a name.";
+        }
+
+        if (Profiles.Any(other => other != profile && string.Equals(other.ServerName.Trim(), profile.ServerName.Trim(), StringComparison.OrdinalIgnoreCase)))
+        {
+            return $"Another server is already called \"{profile.ServerName.Trim()}\".";
+        }
+
+        return JavaMemory.Validate(profile.JavaMemoryMin, profile.JavaMemoryMax)
+               ?? (profile == SelectedProfile && DailyRestartTimesError.Length > 0 ? DailyRestartTimesError : null);
+    }
+
+    /// <summary>Servers whose settings were edited but not saved (compared with the database).</summary>
+    public async Task<IReadOnlyList<ServerProfile>> GetUnsavedProfilesAsync()
+    {
+        var unsaved = new List<ServerProfile>();
+        foreach (var profile in Profiles)
+        {
+            if (await _profileRepository.HasUnsavedChangesAsync(profile, CancellationToken.None))
+            {
+                unsaved.Add(profile);
+            }
+        }
+
+        return unsaved;
+    }
+
+    /// <summary>Saves the given servers; returns the problems of those that could not be saved.</summary>
+    public async Task<IReadOnlyList<string>> SaveProfilesAsync(IEnumerable<ServerProfile> profiles)
+    {
+        var problems = new List<string>();
+        foreach (var profile in profiles)
+        {
+            if (ValidateForSave(profile) is { } problem)
+            {
+                problems.Add($"{profile.ServerName}: {problem}");
+                continue;
+            }
+
+            profile.ServerName = profile.ServerName.Trim();
+            await _profileRepository.SaveAsync(profile, CancellationToken.None);
+        }
+
+        return problems;
     }
 
     [RelayCommand(CanExecute = nameof(HasSelectedProfile))]
@@ -1268,6 +1409,20 @@ public sealed partial class MainViewModel : ObservableObject
 
         var id = SelectedProfile.Id;
         await _profileRepository.DeleteAsync(id, CancellationToken.None);
+        // The manager's copy of the server's added mods; the server folder itself is left alone.
+        try
+        {
+            var extraModStore = Path.Combine(_paths.ExtraMods, id.ToString("N"));
+            if (Directory.Exists(extraModStore))
+            {
+                Directory.Delete(extraModStore, recursive: true);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _logger.LogWarning(ex, "Could not delete the added-mods copy of {ServerId}", id);
+        }
+
         Profiles.Remove(SelectedProfile);
         SelectedProfile = Profiles.FirstOrDefault();
         StatusMessage = "Profile deleted.";
@@ -1353,7 +1508,8 @@ public sealed partial class MainViewModel : ObservableObject
         await RunBusyAsync("Killing server", token => _serverProcessService.KillAsync(SelectedProfile, token));
     }
 
-    [RelayCommand(CanExecute = nameof(CanRunProfileCommand))]
+    // Not blocked by IsBusy: talking to the server during a long backup or update is fine.
+    [RelayCommand(CanExecute = nameof(HasSelectedProfile))]
     private async Task SendConsoleCommandAsync()
     {
         if (SelectedProfile is null || string.IsNullOrWhiteSpace(ConsoleCommandText))
@@ -1362,7 +1518,6 @@ public sealed partial class MainViewModel : ObservableObject
         }
 
         var command = ConsoleCommandText.Trim();
-        ConsoleCommandText = string.Empty;
         if (_commandHistory.Count == 0 || _commandHistory[^1] != command)
         {
             _commandHistory.Add(command);
@@ -1375,9 +1530,14 @@ public sealed partial class MainViewModel : ObservableObject
         _commandHistoryIndex = _commandHistory.Count;
         var result = await _serverProcessService.SendCommandAsync(SelectedProfile, command, CancellationToken.None);
         StatusMessage = result.Success ? "Command sent." : result.Message;
+        // Keep a command that didn't go through (e.g. server offline) so it can be sent again.
+        if (result.Success && ConsoleCommandText.Trim() == command)
+        {
+            ConsoleCommandText = string.Empty;
+        }
     }
 
-    [RelayCommand(CanExecute = nameof(CanRunProfileCommand))]
+    [RelayCommand(CanExecute = nameof(HasSelectedProfile))]
     private async Task SendBroadcastAsync()
     {
         if (SelectedProfile is null || string.IsNullOrWhiteSpace(BroadcastMessageText))
@@ -1419,14 +1579,22 @@ public sealed partial class MainViewModel : ObservableObject
 
         if (!await DialogService.ConfirmAsync(
                 "Restore backup",
-                $"Restore backup '{Path.GetFileName(SelectedBackup.FilePath)}'? Files in the server folder that are also in the backup will be overwritten.",
+                $"Restore backup '{Path.GetFileName(SelectedBackup.FilePath)}'? The world is replaced by the one in the backup and its other files overwrite the current ones. A backup of the current state is made first.",
                 "Restore backup",
                 destructive: true))
         {
             return;
         }
 
-        await RunBusyAsync("Restoring backup", token => _backupService.RestoreBackupAsync(SelectedProfile, SelectedBackup, CreateProgress(), token));
+        if (_serverProcessService.GetRuntimeState(SelectedProfile).Status is not (ServerStatus.Offline or ServerStatus.Crashed))
+        {
+            await DialogService.InfoAsync("Stop the server first", "A backup can only be restored while the server is stopped.");
+            return;
+        }
+
+        var backup = SelectedBackup;
+        await RunBusyAsync("Restoring backup", token => _backupService.RestoreBackupAsync(SelectedProfile, backup, CreateProgress(), token));
+        await RefreshBackupsAsync();
     }
 
     [RelayCommand(CanExecute = nameof(CanRunProfileCommand))]
@@ -1454,8 +1622,9 @@ public sealed partial class MainViewModel : ObservableObject
         }
 
         Logs.Clear();
+        ConsoleLines.Clear();
         ActivityFeed.Clear();
-        foreach (var entry in _logService.GetRecent(SelectedProfile.Id, 1000).Where(MatchesLogFilter))
+        foreach (var entry in _logService.GetRecent(SelectedProfile.Id, 1000))
         {
             AddLogEntry(entry);
         }
@@ -1520,6 +1689,7 @@ public sealed partial class MainViewModel : ObservableObject
 
             var result = await _modpackUpdateService.CheckForUpdateAsync(SelectedProfile, token);
             LatestUpdateMessage = result.Success && result.Value is not null ? result.Value.Message : result.Message;
+            IsModpackUpdateAvailable = result.Success && result.Value?.UpdateAvailable == true;
             return result.Success ? OperationResult.Ok(LatestUpdateMessage) : OperationResult.Fail(result.Message, result.Exception);
         });
     }
@@ -1578,6 +1748,11 @@ public sealed partial class MainViewModel : ObservableObject
             {
                 RestartAfterUpdate = SelectedProfile.CurseForge.RestartAfterUpdate
             }, CreateProgress(), token);
+            LatestUpdateMessage = result.Message;
+            if (result.Success)
+            {
+                IsModpackUpdateAvailable = false;
+            }
 
             if (result.Value?.Changes is not null)
             {
@@ -1590,6 +1765,9 @@ public sealed partial class MainViewModel : ObservableObject
 
             return result.Success ? OperationResult.Ok(result.Message) : OperationResult.Fail(result.Message, result.Exception);
         });
+
+        // The installed modpack and version changed.
+        RefreshSelectedProfileBindings();
     }
 
     [RelayCommand(CanExecute = nameof(HasSelectedProfile))]
@@ -1852,7 +2030,15 @@ public sealed partial class MainViewModel : ObservableObject
             }
         }
 
-        if (entry.Kind is LogEntryKind.Activity or LogEntryKind.Crash or LogEntryKind.Error or LogEntryKind.Warning or LogEntryKind.PlayerJoined or LogEntryKind.PlayerLeft)
+        ConsoleLines.Add(entry);
+        while (ConsoleLines.Count > 1000)
+        {
+            ConsoleLines.RemoveAt(0);
+        }
+
+        // Modded servers print hundreds of warnings; those stay in the console and on the Logs page
+        // ("Problems"), so the feed keeps what it promises: starts, stops, crashes, commands and players.
+        if (entry.Kind is LogEntryKind.Activity or LogEntryKind.Crash or LogEntryKind.PlayerJoined or LogEntryKind.PlayerLeft)
         {
             ActivityFeed.Insert(0, entry);
             while (ActivityFeed.Count > 200)
@@ -1868,6 +2054,11 @@ public sealed partial class MainViewModel : ObservableObject
     {
         if (value == 0)
         {
+            // Profiles are plain objects: memory, modpack and schedule edits made on other pages are not
+            // announced, so re-read them when the dashboard is shown again.
+            RefreshSelectedProfileBindings();
+            _ = RefreshNextRestartAsync();
+            _ = RefreshApiKeyStateAsync();
             // Pick up firewall changes made outside the app.
             _firewallCache.Clear();
             RefreshSetupSteps();
@@ -1876,6 +2067,11 @@ public sealed partial class MainViewModel : ObservableObject
         {
             // The port may have changed in server.properties.
             RebuildAddressPlan();
+        }
+        else if (value == ModsTabIndex)
+        {
+            // The target version follows the installed pack, which an update may have changed.
+            RefreshExtraMods();
         }
     }
 
@@ -2024,7 +2220,7 @@ public sealed partial class MainViewModel : ObservableObject
             SetupSteps.Add(new SetupStep(
                 "CurseForge API key",
                 HasCurseForgeApiKey ? "Saved for all servers." : "Needed to download modpacks. It's free from the CurseForge console.",
-                HasCurseForgeApiKey, false, "Add key", GoToCommand, "6"));
+                HasCurseForgeApiKey, false, "Add key", GoToCommand, "7"));
         }
 
         if (usesCurseForge && profile.InstalledModpack is null)

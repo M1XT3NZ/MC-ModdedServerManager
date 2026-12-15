@@ -85,3 +85,44 @@ public sealed class BytesToSizeConverter : IValueConverter
 
     public object? ConvertBack(object? value, Type targetType, object? parameter, CultureInfo culture) => BindingOperations.DoNothing;
 }
+
+/// <summary>Strips the "[time] [thread/LEVEL] [logger]:" prefix of a server line for the activity feed.</summary>
+public sealed partial class ActivityTextConverter : IValueConverter
+{
+    public static readonly ActivityTextConverter Instance = new();
+
+    public object? Convert(object? value, Type targetType, object? parameter, CultureInfo culture) =>
+        value is string text ? LogPrefix().Replace(text, string.Empty) : value;
+
+    public object? ConvertBack(object? value, Type targetType, object? parameter, CultureInfo culture) =>
+        BindingOperations.DoNothing;
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"^(\[[^\]]*\]\s*)+:\s*")]
+    private static partial System.Text.RegularExpressions.Regex LogPrefix();
+}
+
+/// <summary>Readable names for enum values shown in drop-downs ("CheckEveryXHours" → "Check every X hours").</summary>
+public sealed class EnumDisplayConverter : IValueConverter
+{
+    public static readonly EnumDisplayConverter Instance = new();
+
+    private static readonly Dictionary<string, string> Names = new()
+    {
+        ["ManualOnly"] = "Manual only",
+        ["CheckOnAppStartup"] = "Check when the app starts",
+        ["CheckBeforeScheduledRestart"] = "Check and apply at scheduled restarts",
+        ["CheckEveryXHours"] = "Check every X hours",
+        ["SafeUpdate"] = "Safe: keep files you added",
+        ["FullUpdate"] = "Full: remove everything not in the pack",
+        ["Unknown"] = "Any",
+        ["NeoForge"] = "NeoForge",
+        ["PlayerJoined"] = "Joined",
+        ["PlayerLeft"] = "Left"
+    };
+
+    public object? Convert(object? value, Type targetType, object? parameter, CultureInfo culture) =>
+        value is Enum e && Names.TryGetValue(e.ToString(), out var name) ? name : value?.ToString();
+
+    public object? ConvertBack(object? value, Type targetType, object? parameter, CultureInfo culture) =>
+        BindingOperations.DoNothing;
+}

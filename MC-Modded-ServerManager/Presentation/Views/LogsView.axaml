@@ -22,7 +22,7 @@
                 <DataGridTemplateColumn Header="Kind" Width="120">
                     <DataGridTemplateColumn.CellTemplate>
                         <DataTemplate>
-                            <TextBlock Text="{Binding Kind}" VerticalAlignment="Center" Margin="12,0" TextWrapping="NoWrap"
+                            <TextBlock Text="{Binding Kind, Converter={x:Static conv:EnumDisplayConverter.Instance}}" VerticalAlignment="Center" Margin="12,0" TextWrapping="NoWrap"
                                        Foreground="{Binding Kind, Converter={x:Static conv:LogKindToBrushConverter.Instance}}" />
                         </DataTemplate>
                     </DataGridTemplateColumn.CellTemplate>

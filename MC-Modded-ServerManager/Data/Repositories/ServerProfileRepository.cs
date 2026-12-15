@@ -34,6 +34,63 @@ public sealed class ServerProfileRepository : IServerProfileRepository
         }
     }
 
+    public Task<bool> HasUnsavedChangesAsync(ServerProfile profile, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ServerProfile? stored;
+        lock (_gate)
+        {
+            stored = _context.Profiles.FindById(profile.Id);
+        }
+
+        // Both sides go through the database mapping, so stored precision (e.g. milliseconds) can't differ.
+        return Task.FromResult(stored is not null && Comparable(stored) != Comparable(profile));
+    }
+
+    private static string Comparable(ServerProfile profile)
+    {
+        var document = LiteDB.BsonMapper.Global.ToDocument(profile);
+        document.Remove(nameof(ServerProfile.UpdatedAt));
+        if (document[nameof(ServerProfile.AdminMessages)] is LiteDB.BsonDocument messages &&
+            messages[nameof(AdminMessageSettings.Templates)] is LiteDB.BsonArray templates)
+        {
+            foreach (var template in templates.Where(value => value.IsDocument))
+            {
+                template.AsDocument.Remove(nameof(AdminMessageTemplate.LastSentAt));
+            }
+        }
+
+        RemoveNulls(document);
+        return LiteDB.JsonSerializer.Serialize(document);
+    }
+
+    /// <summary>Empty strings are stored as nothing and read back as null; treat both the same.</summary>
+    private static void RemoveNulls(LiteDB.BsonValue value)
+    {
+        if (value.IsDocument)
+        {
+            var document = value.AsDocument;
+            foreach (var key in document.Keys.ToList())
+            {
+                if (document[key].IsNull)
+                {
+                    document.Remove(key);
+                }
+                else
+                {
+                    RemoveNulls(document[key]);
+                }
+            }
+        }
+        else if (value.IsArray)
+        {
+            foreach (var item in value.AsArray)
+            {
+                RemoveNulls(item);
+            }
+        }
+    }
+
     public Task SaveAsync(ServerProfile profile, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();

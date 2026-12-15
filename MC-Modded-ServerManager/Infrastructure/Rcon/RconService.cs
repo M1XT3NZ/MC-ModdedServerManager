@@ -30,24 +30,33 @@ public sealed class RconService : IRconService
             return OperationResult<string>.Fail("RCON password is missing.");
         }
 
+        // A frozen server can accept the connection and never answer; without a limit, Stop would wait forever
+        // and never reach its timeout and force kill.
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(30));
+        var token = timeout.Token;
         try
         {
             using var client = new TcpClient();
-            await client.ConnectAsync(profile.Rcon.Host, profile.Rcon.Port, cancellationToken);
+            await client.ConnectAsync(profile.Rcon.Host, profile.Rcon.Port, token);
             await using var stream = client.GetStream();
 
             var requestId = Random.Shared.Next(1, int.MaxValue);
-            await WritePacketAsync(stream, requestId, PacketTypeAuth, profile.Rcon.Password, cancellationToken);
-            var authResponse = await ReadPacketAsync(stream, cancellationToken);
+            await WritePacketAsync(stream, requestId, PacketTypeAuth, profile.Rcon.Password, token);
+            var authResponse = await ReadPacketAsync(stream, token);
             if (authResponse.RequestId == -1)
             {
                 return OperationResult<string>.Fail("RCON authentication failed.");
             }
 
             requestId++;
-            await WritePacketAsync(stream, requestId, PacketTypeCommand, command, cancellationToken);
-            var commandResponse = await ReadPacketAsync(stream, cancellationToken);
+            await WritePacketAsync(stream, requestId, PacketTypeCommand, command, token);
+            var commandResponse = await ReadPacketAsync(stream, token);
             return OperationResult<string>.Ok(commandResponse.Payload, "RCON command sent.");
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return OperationResult<string>.Fail("RCON did not answer within 30 seconds.");
         }
         catch (OperationCanceledException)
         {
@@ -79,7 +88,8 @@ public sealed class RconService : IRconService
     {
         var lengthBytes = await ReadExactlyAsync(stream, 4, cancellationToken);
         var length = BitConverter.ToInt32(lengthBytes, 0);
-        if (length < 10 || length > 4096)
+        // Minecraft sends up to 4096 bytes of text per packet, plus 10 bytes of header.
+        if (length < 10 || length > 4096 + 10)
         {
             throw new InvalidDataException($"Invalid RCON packet length: {length}");
         }

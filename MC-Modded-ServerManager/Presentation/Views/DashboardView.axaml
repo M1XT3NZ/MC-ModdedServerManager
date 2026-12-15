@@ -114,7 +114,7 @@
 
                 <Border Background="#0B0E13" BorderBrush="{StaticResource BorderBrush}" BorderThickness="0,1,0,0">
                     <Panel>
-                        <ListBox x:Name="ConsoleList" Classes="console" ItemsSource="{Binding Logs}" Padding="0,6">
+                        <ListBox x:Name="ConsoleList" Classes="console" ItemsSource="{Binding ConsoleLines}" Padding="0,6">
                             <ListBox.ItemTemplate>
                                 <DataTemplate>
                                     <Grid ColumnDefinitions="74,*">
@@ -128,7 +128,7 @@
                         </ListBox>
                         <TextBlock Text="No output yet. Start the server to see its console here."
                                    Classes="muted" HorizontalAlignment="Center" VerticalAlignment="Center"
-                                   IsVisible="{Binding !Logs.Count}" />
+                                   IsVisible="{Binding !ConsoleLines.Count}" />
                     </Panel>
                 </Border>
             </DockPanel>
@@ -143,8 +143,9 @@
                         <Button Content="Backup now" Command="{Binding BackupCommand}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" Margin="0,0,6,8" />
                         <Button Content="Check updates" Command="{Binding CheckForUpdatesCommand}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" Margin="6,0,0,8" />
                     </UniformGrid>
-                    <Button Content="Update now" Classes="accent" Command="{Binding UpdateNowCommand}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" />
-                    <TextBlock Text="{Binding LatestUpdateMessage}" Classes="muted" FontSize="12" Margin="0,10,0,0" />
+                    <Button Content="Update now" Classes.accent="{Binding IsModpackUpdateAvailable}" Command="{Binding UpdateNowCommand}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" />
+                    <TextBlock Text="{Binding LatestUpdateMessage}" Classes="muted" FontSize="12" Margin="0,10,0,0" TextWrapping="Wrap"
+                               IsVisible="{Binding LatestUpdateMessage, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
                 </StackPanel>
             </Border>
 
@@ -156,7 +157,7 @@
                             <ListBox.ItemTemplate>
                                 <DataTemplate>
                                     <StackPanel Spacing="2">
-                                        <TextBlock Text="{Binding Message}" />
+                                        <TextBlock Text="{Binding Message, Converter={x:Static conv:ActivityTextConverter.Instance}}" TextWrapping="Wrap" />
                                         <TextBlock Text="{Binding Timestamp, StringFormat={}{0:g}}" Classes="muted" FontSize="11" />
                                     </StackPanel>
                                 </DataTemplate>

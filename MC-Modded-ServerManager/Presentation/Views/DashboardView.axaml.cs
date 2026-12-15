@@ -1,3 +1,4 @@
+using Avalonia.VisualTree;
 using System.Collections.Specialized;
 using Avalonia.Controls;
 using Avalonia.Input;
@@ -61,24 +62,32 @@ public partial class DashboardView : UserControl
     {
         if (_viewModel is not null)
         {
-            _viewModel.Logs.CollectionChanged -= OnLogsChanged;
+            _viewModel.ConsoleLines.CollectionChanged -= OnLogsChanged;
         }
 
         _viewModel = DataContext as MainViewModel;
         if (_viewModel is not null)
         {
-            _viewModel.Logs.CollectionChanged += OnLogsChanged;
+            _viewModel.ConsoleLines.CollectionChanged += OnLogsChanged;
         }
     }
 
     private void OnLogsChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {
-        if (e.Action != NotifyCollectionChangedAction.Add || _viewModel is null || _viewModel.Logs.Count == 0)
+        if (e.Action != NotifyCollectionChangedAction.Add || _viewModel is null || _viewModel.ConsoleLines.Count == 0)
         {
             return;
         }
 
-        var last = _viewModel.Logs[^1];
+        // Don't pull the view down while someone has scrolled up to read; the layout has not grown yet,
+        // so this measures where they were before the new line.
+        if (ConsoleList.GetVisualDescendants().OfType<ScrollViewer>().FirstOrDefault() is { } scroller &&
+            scroller.Offset.Y + scroller.Viewport.Height < scroller.Extent.Height - 40)
+        {
+            return;
+        }
+
+        var last = _viewModel.ConsoleLines[^1];
         Dispatcher.UIThread.Post(() => ConsoleList.ScrollIntoView(last), DispatcherPriority.Background);
     }
 }

@@ -51,11 +51,23 @@ public sealed class SettingsService : ISettingsService
         }
     }
 
-    public Task SaveAsync(AppSettings settings, CancellationToken cancellationToken)
+    public Task SaveAsync(AppSettings settings, CancellationToken cancellationToken) =>
+        SaveCoreAsync(settings, keepStoredApiKey: true, cancellationToken);
+
+    /// <param name="keepStoredApiKey">
+    /// The key is only changed through <see cref="SetCurseForgeApiKeyAsync"/>. Settings held by the UI were loaded
+    /// before a key was saved, so a normal save must not write their (empty or old) key back.
+    /// </param>
+    private Task SaveCoreAsync(AppSettings settings, bool keepStoredApiKey, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         lock (_gate)
         {
+            if (keepStoredApiKey && _context.Settings.FindById(DefaultSettingsId()) is { } stored)
+            {
+                settings.ProtectedCurseForgeApiKey = stored.ProtectedCurseForgeApiKey;
+            }
+
             Normalize(settings);
             settings.DefaultBackupDirectory = _paths.MigrateLegacyPath(settings.DefaultBackupDirectory);
             settings.DefaultServerDirectory = NormalizeDefaultServerDirectory(settings.DefaultServerDirectory);
@@ -86,6 +98,14 @@ public sealed class SettingsService : ISettingsService
         }
     }
 
+    public async Task<string> GetMissingApiKeyMessageAsync(CancellationToken cancellationToken)
+    {
+        var settings = await GetAsync(cancellationToken);
+        return string.IsNullOrWhiteSpace(settings.ProtectedCurseForgeApiKey)
+            ? "No CurseForge API key is saved. Add it under App Settings."
+            : "The saved CurseForge API key can't be read by this Windows account (keys are encrypted per user and PC). Enter it again under App Settings.";
+    }
+
     public async Task SetCurseForgeApiKeyAsync(string apiKey, CancellationToken cancellationToken)
     {
         var settings = await GetAsync(cancellationToken);
@@ -105,7 +125,7 @@ public sealed class SettingsService : ISettingsService
             settings.ProtectedCurseForgeApiKey = Convert.ToBase64String(protectedBytes);
         }
 
-        await SaveAsync(settings, cancellationToken);
+        await SaveCoreAsync(settings, keepStoredApiKey: false, cancellationToken);
     }
 
     private AppSettings CreateDefaultSettings() => new()

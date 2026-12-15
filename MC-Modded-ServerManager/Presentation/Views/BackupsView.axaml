@@ -10,7 +10,7 @@
                 <Grid DockPanel.Dock="Top" ColumnDefinitions="*,Auto" Margin="20,16,16,12">
                     <StackPanel>
                         <TextBlock Text="Backups" Classes="section-title" />
-                        <TextBlock Text="Restoring overwrites the files a backup contains." Classes="muted" FontSize="12" />
+                        <TextBlock Text="Restoring replaces the world with the backup's. The current state is backed up first." Classes="muted" FontSize="12" />
                     </StackPanel>
                     <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Top">
                         <Button Classes="icon" Command="{Binding RefreshBackupsCommand}" ToolTip.Tip="Refresh">
@@ -46,7 +46,7 @@
                         <TextBlock Text="Where backups for this server are written." Classes="section-hint" />
                         <TextBlock Text="Backup folder" Classes="field-label" />
                         <Grid Classes="input-row" ColumnDefinitions="*,Auto,Auto">
-                            <TextBox Text="{Binding SelectedProfile.Backup.BackupDirectory}" />
+                            <TextBox Text="{Binding SelectedProfile.Backup.BackupDirectory}" PlaceholderText="Default: the app's backups folder" />
                             <Button Grid.Column="1" Content="Browse…" Command="{Binding BrowseFolderCommand}" CommandParameter="BackupDirectory" Margin="0,0,8,0" />
                             <Button Grid.Column="2" Command="{Binding OpenBackupFolderCommand}" ToolTip.Tip="Open backup folder">
                                 <PathIcon Data="{StaticResource IconFolder}" />

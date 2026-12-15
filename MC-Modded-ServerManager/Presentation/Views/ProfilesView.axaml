@@ -186,10 +186,10 @@
                             </StackPanel>
                             <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="12" VerticalAlignment="Top">
                                 <Button Content="Set up automatically" Command="{Binding SetUpRconCommand}" />
-                                <ToggleSwitch IsChecked="{Binding SelectedProfile.Rcon.Enabled}" OnContent="Enabled" OffContent="Disabled" />
+                                <ToggleSwitch x:Name="RconToggle" IsChecked="{Binding SelectedProfile.Rcon.Enabled}" OnContent="Enabled" OffContent="Disabled" />
                             </StackPanel>
                         </Grid>
-                        <Grid ColumnDefinitions="2*,16,*,16,2*" IsEnabled="{Binding SelectedProfile.Rcon.Enabled}">
+                        <Grid ColumnDefinitions="2*,16,*,16,2*" IsEnabled="{Binding #RconToggle.IsChecked}">
                             <StackPanel>
                                 <TextBlock Text="Host" Classes="field-label" />
                                 <TextBox Text="{Binding SelectedProfile.Rcon.Host}" />

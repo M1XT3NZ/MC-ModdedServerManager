@@ -23,6 +23,7 @@ public sealed class AppDataPaths
         JavaRuntimes = Path.Combine(Root, "java-runtimes");
         ManualDownloads = Path.Combine(Root, "manual-downloads");
         Rollbacks = Path.Combine(Root, "rollbacks");
+        ExtraMods = Path.Combine(Root, "extra-mods");
 
         Directory.CreateDirectory(Data);
         Directory.CreateDirectory(Logs);
@@ -32,7 +33,11 @@ public sealed class AppDataPaths
         Directory.CreateDirectory(JavaRuntimes);
         Directory.CreateDirectory(ManualDownloads);
         Directory.CreateDirectory(Rollbacks);
+        Directory.CreateDirectory(ExtraMods);
     }
+
+    /// <summary>The manager's own copy of each server's extra mods, one folder per server ID.</summary>
+    public string ExtraMods { get; }
 
     public string LegacyRoot { get; }
     public string Root { get; }

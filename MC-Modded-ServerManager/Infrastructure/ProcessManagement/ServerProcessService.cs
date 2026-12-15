@@ -103,6 +103,39 @@ public sealed class ServerProcessService : IServerProcessService
                 AppendActivity(profile, $"Java runtime could not be resolved ({javaRuntime.Message}). Starting the script with its own Java detection.");
             }
 
+            if (ShouldUseStartupScript(profile) && ResolveStartupScriptPath(profile) is { Length: > 0 } script &&
+                Path.GetDirectoryName(script) is { } scriptDirectory)
+            {
+                try
+                {
+                    if (!profile.MemoryManagedInArgsFile)
+                    {
+                        // First start under the manager: keep memory someone already set in the file.
+                        var (fileMin, fileMax) = JavaMemory.ReadUserJvmArgs(scriptDirectory);
+                        if (fileMax is not null)
+                        {
+                            profile.JavaMemoryMax = fileMax;
+                            profile.JavaMemoryMin = fileMin is not null && JavaMemory.Validate(fileMin, fileMax) is null
+                                ? fileMin
+                                : JavaMemory.ToMegabytes(profile.JavaMemoryMin) <= JavaMemory.ToMegabytes(fileMax) ? profile.JavaMemoryMin : fileMax;
+                            AppendActivity(profile, $"Using the memory from user_jvm_args.txt ({profile.JavaMemoryMin}–{profile.JavaMemoryMax}). Change it under Server Settings from now on.");
+                        }
+
+                        profile.MemoryManagedInArgsFile = true;
+                        await _profileRepository.SaveAsync(profile, cancellationToken);
+                    }
+
+                    if (JavaMemory.SyncUserJvmArgs(profile, scriptDirectory))
+                    {
+                        AppendActivity(profile, $"Memory set to {profile.JavaMemoryMin}–{profile.JavaMemoryMax} in user_jvm_args.txt.");
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    _logger.LogWarning(ex, "Could not update user_jvm_args.txt for {ServerName}", profile.ServerName);
+                }
+            }
+
             var startInfo = CreateStartInfo(profile, resolvedJava);
             var process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
             if (!process.Start())
@@ -446,6 +479,11 @@ public sealed class ServerProcessService : IServerProcessService
 
     private OperationResult ValidateProfile(ServerProfile profile)
     {
+        if (JavaMemory.Validate(profile.JavaMemoryMin, profile.JavaMemoryMax) is { } memoryProblem)
+        {
+            return OperationResult.Fail(memoryProblem);
+        }
+
         if (string.IsNullOrWhiteSpace(profile.ServerRootFolder) || !Directory.Exists(profile.ServerRootFolder))
         {
             return OperationResult.Fail("Server root folder does not exist.");
@@ -584,16 +622,56 @@ public sealed class ServerProcessService : IServerProcessService
             return;
         }
 
-        var exit = TryGetExitCode(managed.Process) is { } code ? $"exit code {code}" : "an unknown exit code";
+        var exitCode = TryGetExitCode(managed.Process);
+        if (exitCode == 0 && !ProcessTree.IsScriptWrapper(managed.Process))
+        {
+            // Java exits with 0 after "/stop" (an op in game, or the console): a normal stop, not a crash.
+            AppendActivity(profile, "The server was stopped from in game or its console.");
+            SetState(profile, ServerStatus.Offline, "Offline", lastStoppedAt: DateTimeOffset.UtcNow);
+            return;
+        }
+
+        var exit = exitCode is { } code ? $"exit code {code}" : "an unknown exit code";
         SetState(profile, ServerStatus.Crashed, $"Crashed with {exit}", lastCrashAt: DateTimeOffset.UtcNow);
         AppendLog(profile, "activity", $"Server crashed with {exit}.");
 
-        if (profile.AutoRestartOnCrash)
+        if (!profile.AutoRestartOnCrash)
         {
-            await Task.Delay(TimeSpan.FromSeconds(5));
+            return;
+        }
+
+        // A server that crashes on every start (a broken mod, a bad config) would otherwise restart forever.
+        var recent = _crashTimes.GetOrAdd(profile.Id, _ => new Queue<DateTimeOffset>());
+        lock (recent)
+        {
+            var now = DateTimeOffset.UtcNow;
+            recent.Enqueue(now);
+            while (recent.Count > 0 && now - recent.Peek() > CrashLoopWindow)
+            {
+                recent.Dequeue();
+            }
+
+            if (recent.Count > MaxCrashRestarts)
+            {
+                recent.Clear();
+                var message = $"Crashed {MaxCrashRestarts + 1} times within {CrashLoopWindow.TotalMinutes:0} minutes; not restarting it again. Check the log for the cause.";
+                SetState(profile, ServerStatus.Crashed, message);
+                AppendLog(profile, "activity", message);
+                return;
+            }
+        }
+
+        await Task.Delay(TimeSpan.FromSeconds(5));
+        // Someone may have started (or deleted) it during the delay.
+        if (!_processes.ContainsKey(profile.Id) && GetRuntimeState(profile).Status == ServerStatus.Crashed)
+        {
             await StartAsync(profile, CancellationToken.None);
         }
     }
+
+    private const int MaxCrashRestarts = 3;
+    private static readonly TimeSpan CrashLoopWindow = TimeSpan.FromMinutes(10);
+    private readonly ConcurrentDictionary<Guid, Queue<DateTimeOffset>> _crashTimes = new();
 
     private void SetState(
         ServerProfile profile,
