@@ -22,6 +22,12 @@ public sealed class ServerProfile
     /// sizes already in the file instead of overwriting them.
     /// </summary>
     public bool MemoryManagedInArgsFile { get; set; }
+
+    /// <summary>
+    /// How the pack's start script started Java, recorded on the first start once the server was ready. Later starts
+    /// run this Java command directly instead of the script. Cleared when the pack changes.
+    /// </summary>
+    public RecordedLaunch? RecordedLaunch { get; set; }
     public bool AutoStart { get; set; }
     public bool AutoRestartOnCrash { get; set; } = true;
     public bool ForceKillOnStopTimeout { get; set; } = false;
@@ -47,6 +53,21 @@ public sealed class ServerProfile
     public int VerifiedAddressPort { get; set; }
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
     public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
+}
+
+/// <summary>A Java command line copied from a running server that its start script launched.</summary>
+public sealed class RecordedLaunch
+{
+    /// <summary>The start script it was recorded from, as in <see cref="ServerProfile.StartupScriptPath"/>.</summary>
+    public string Script { get; set; } = string.Empty;
+
+    /// <summary>The Java executable the script used (a full path, or "java" when it came from PATH).</summary>
+    public string JavaPath { get; set; } = string.Empty;
+
+    /// <summary>Everything after the Java executable, one argument per entry.</summary>
+    public List<string> Arguments { get; set; } = new();
+    public string WorkingDirectory { get; set; } = string.Empty;
+    public DateTimeOffset RecordedAt { get; set; } = DateTimeOffset.UtcNow;
 }
 
 public sealed class RconSettings
@@ -77,6 +98,12 @@ public sealed class ServerRuntimeState
     public string LastRestartReason { get; set; } = string.Empty;
     public int? ProcessId { get; set; }
     public string StatusMessage { get; set; } = "Offline";
+
+    /// <summary>
+    /// Set for a change the manager makes behind the scenes (falling back to the start script when a recorded start
+    /// fails), which is not news for Discord.
+    /// </summary>
+    public bool Quiet { get; set; }
 
     /// <summary>Players online, or null while unknown (server not running or not finished starting).</summary>
     public int? OnlinePlayers { get; set; }

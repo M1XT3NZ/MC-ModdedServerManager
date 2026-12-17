@@ -90,6 +90,50 @@ public static class ProcessTree
         return result;
     }
 
+    /// <summary>
+    /// The Java process that runs the server: of the Java processes under <paramref name="root"/>, one that started no
+    /// Java of its own (ServerStarter is a Java program that starts the server's Java), the newest if there are several.
+    /// </summary>
+    public static Process? FindServerJava(Process root)
+    {
+        var java = FindJavaDescendants(root);
+        if (java.Count <= 1)
+        {
+            return java.FirstOrDefault();
+        }
+
+        var parents = Snapshot().ToDictionary(entry => entry.Pid, entry => entry.Parent);
+
+        bool HasJavaAncestor(int pid, int ancestor)
+        {
+            for (var current = pid; parents.TryGetValue(current, out var parent) && parent != current && parent != root.Id; current = parent)
+            {
+                if (parent == ancestor)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        var leaves = java.Where(candidate => !java.Any(other => other.Id != candidate.Id && HasJavaAncestor(other.Id, candidate.Id)))
+            .OrderByDescending(process =>
+            {
+                try { return process.StartTime; }
+                catch (Exception ex) when (ex is InvalidOperationException or Win32Exception) { return DateTime.MinValue; }
+            })
+            .ToList();
+        var chosen = leaves.FirstOrDefault();
+        foreach (var other in java.Where(process => process != chosen))
+        {
+            other.Dispose();
+        }
+
+
+        return chosen;
+    }
+
     /// <summary>Freezes the script so it can't start Java again while the server shuts down.</summary>
     public static bool Suspend(Process process) => OperatingSystem.IsWindows() && TryCall(NtSuspendProcess, process);
 

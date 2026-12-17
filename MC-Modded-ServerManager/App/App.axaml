@@ -141,6 +141,9 @@
             <Setter Property="Foreground" Value="{StaticResource TextSecondaryBrush}" />
             <Setter Property="Margin" Value="0,0,0,16" />
         </Style>
+        <Style Selector="TextBlock.warning">
+            <Setter Property="Foreground" Value="{StaticResource WarningBrush}" />
+        </Style>
         <Style Selector="TextBlock.muted">
             <Setter Property="Foreground" Value="{StaticResource TextSecondaryBrush}" />
         </Style>

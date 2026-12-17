@@ -116,6 +116,28 @@
                             </StackPanel>
                             <Button Grid.Column="1" Content="Detect" Command="{Binding DetectLaunchCommand}" VerticalAlignment="Top" />
                         </Grid>
+                        <Border Background="{StaticResource PanelAltBrush}" Padding="14,12" Margin="0,0,0,16" CornerRadius="6">
+                            <StackPanel Spacing="6">
+                                <Grid ColumnDefinitions="*,Auto">
+                                    <TextBlock Text="How this server starts" Classes="caption" VerticalAlignment="Center" />
+                                    <Button Grid.Column="1" Content="Run setup again" Command="{Binding RunSetupAgainCommand}"
+                                            IsVisible="{Binding HasRecordedLaunch}" Padding="8,2" MinHeight="0"
+                                            ToolTip.Tip="Run the pack's start script on the next start and record its Java command again" />
+                                </Grid>
+                                <TextBlock Text="{Binding LaunchTitle}" FontWeight="SemiBold" TextWrapping="Wrap" />
+                                <ItemsControl ItemsSource="{Binding LaunchInfo}">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <Grid ColumnDefinitions="90,*" Margin="0,2">
+                                                <TextBlock Text="{Binding Label}" Classes="muted" FontSize="12" />
+                                                <TextBlock Grid.Column="1" Text="{Binding Text}" FontSize="12" TextWrapping="Wrap"
+                                                           Classes.warning="{Binding IsWarning}" />
+                                            </Grid>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </StackPanel>
+                        </Border>
                         <Grid ColumnDefinitions="2*,16,*,16,*">
                             <StackPanel>
                                 <TextBlock Text="Java executable" Classes="field-label" />

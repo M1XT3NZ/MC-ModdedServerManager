@@ -312,9 +312,30 @@ If your provider has a proxy or CDN switch (an orange cloud), turn it off for th
 
 **Check** looks the records up using this PC's own DNS servers (no outside service) and confirms the name and, if needed, the SRV record lead to the same address as your domain. New records can take a few minutes to appear. Once the check passes, the address shows in the header (click to copy) and the checklist step is done. If the server's port changes later, check again.
 
-## Memory for Servers Started by a Script
+## How a Server Starts
 
-Start scripts such as `run.bat` and ATM10's `startserver.bat` read their memory from `user_jvm_args.txt`. On every start, the manager writes the memory set under **Server Settings** into that file, so it is what the server actually gets. On the first start under the manager, memory already set in the file is taken over into the server settings instead of being overwritten.
+Server packs don't all start the same way, so the manager lets the pack's own start script do the setup once and then takes over:
+
+1. **First start:** the pack's start script runs, so it can install the modloader, download mods or Java, and ask its questions. You can answer them in the console on the Dashboard.
+2. **Once the server is ready**, the manager records the Java command the script used: the server's own Java, not a launcher in between.
+3. **Every later start** runs that Java command directly, with the memory and extra arguments from **Server Settings**. The script no longer runs, so its restart loops and prompts can't get in the way.
+
+After a modpack install or update, the recorded command is cleared and the next start runs the script again. The same happens when the files the command needs are gone. If Java quits before Minecraft writes its first log line, the manager quietly starts the script instead, and records the command again. None of this is reported to Discord as a crash or an extra start. **Run setup again** on the card does it by hand.
+
+**Server Settings → Launch → How this server starts** shows which way the server starts now. For the first start, the manager reads the start files to handle each kind of pack:
+
+| Pack start | Examples | What the manager does |
+|---|---|---|
+| ServerPackCreator (`variables.txt` + `start.ps1`) | many CurseForge server packs | Writes the memory into `JAVA_ARGS` and sets `RESTART=false` and `WAIT_FOR_USER_INPUT=false`. Answers the "path contains spaces" question. |
+| Script with settings in environment variables | ATM10/ATM11, Lucky World | Sets `ATM10_RESTART=false` (and the pack's Java variable) for the script. Memory goes into `user_jvm_args.txt`. |
+| ServerStarter (`server-setup-config.yaml`) | Craftoria | Writes `maxRam`, `minRam` and `autoRestart: false` into the yaml. |
+| `settings.bat` with `MIN_RAM`/`MAX_RAM` | SkyFactory 4 | Writes the memory into `settings.bat`. |
+| Plain Forge/NeoForge `run.bat`, or a script with one `java -jar` line | most smaller packs | Starts Java directly with the script's arguments, skipping its restart loop and `pause`. Memory comes from Server Settings. |
+| Only a modloader installer | SkyFactory 5, some Forge packs | Runs `java -jar <installer> --installServer` once on the first start (output in the log), then starts the server. |
+| Other scripts | Better MC, Vault Hunters | Runs the script. Questions it asks (like Vault Hunters' "Sky Vaults?") can be answered in the console on the Dashboard while it starts. |
+| FTB installer only | FTB packs | Not started: run the FTB server installer first. |
+
+On the first start under the manager, memory already set in the pack's files is taken over into **Server Settings** instead of being overwritten. After that, the memory in Server Settings is what the server gets. When the memory is written into the start script itself, the card says so, and it has to be changed in the script.
 
 ## Start Scripts with Their Own Restart Loop
 

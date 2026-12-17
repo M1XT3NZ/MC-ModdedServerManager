@@ -21,7 +21,6 @@ public sealed record LaunchDetection(string? StartupScript, string? ServerJar, b
 /// <summary>Reads and adjusts files in a Minecraft server folder: launch files, server.properties and eula.txt.</summary>
 public static class ServerFolderInspector
 {
-    private static readonly string[] WindowsScripts = ["startserver.bat", "start.bat", "run.bat", "startserver.cmd", "start.cmd", "run.cmd"];
     private static readonly string[] UnixScripts = ["startserver.sh", "start.sh", "run.sh"];
 
     // Launcher jars produced by the modloader installers, best first.
@@ -40,9 +39,21 @@ public static class ServerFolderInspector
                               Directory.Exists(Path.Combine(root, "mods")) ||
                               Directory.Exists(Path.Combine(root, "world"));
 
-        var scripts = OperatingSystem.IsWindows() ? WindowsScripts.Concat(UnixScripts) : UnixScripts.Concat(WindowsScripts);
-        var script = scripts.FirstOrDefault(name => File.Exists(Path.Combine(root, name)));
+        // The analyzer knows the start scripts of the common server pack kinds (start_server.bat, vh-setup.bat, ...).
+        var analysis = LaunchAnalyzer.Analyze(root);
+        var script = analysis.Kind == LaunchKind.Jar ? null : analysis.Script;
+        if (script is null && !OperatingSystem.IsWindows())
+        {
+            script = UnixScripts.FirstOrDefault(name => File.Exists(Path.Combine(root, name)));
+        }
 
+        var jar = FindServerJar(root);
+        return new LaunchDetection(script, jar, looksLikeServer || script is not null || jar is not null);
+    }
+
+    /// <summary>A server jar in <paramref name="root"/> (never an installer), relative to it, or null.</summary>
+    public static string? FindServerJar(string root)
+    {
         string? jar = KnownJars.FirstOrDefault(name => File.Exists(Path.Combine(root, name)));
         if (jar is null)
         {
@@ -62,7 +73,7 @@ public static class ServerFolderInspector
             }
         }
 
-        return new LaunchDetection(script, jar, looksLikeServer || script is not null || jar is not null);
+        return jar;
     }
 
     /// <summary>Points the profile at the detected launch files. Returns false when nothing was found.</summary>
@@ -103,11 +114,20 @@ public static class ServerFolderInspector
     }
 
     /// <summary>True when the configured startup script or server jar exists.</summary>
+    /// <summary>
+    /// True when the server can be started: its start script or jar exists, or the folder holds a modloader installer
+    /// the manager runs before the first start.
+    /// </summary>
     public static bool HasLaunchTarget(ServerProfile profile)
     {
         var path = profile.UseStartupScript ? profile.StartupScriptPath : profile.ServerJarPath;
-        return !string.IsNullOrWhiteSpace(path) && !string.IsNullOrWhiteSpace(profile.ServerRootFolder) &&
-               File.Exists(Resolve(profile.ServerRootFolder, path));
+        if (!string.IsNullOrWhiteSpace(path) && !string.IsNullOrWhiteSpace(profile.ServerRootFolder) &&
+            File.Exists(Resolve(profile.ServerRootFolder, path)))
+        {
+            return true;
+        }
+
+        return LaunchAnalyzer.Analyze(profile).Install is not null;
     }
 
     public static bool IsEulaAccepted(string serverDirectory)

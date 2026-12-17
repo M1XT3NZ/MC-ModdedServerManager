@@ -9,7 +9,7 @@ using Microsoft.Extensions.Logging;
 
 namespace MC_Modded_ServerManager.Infrastructure.ProcessManagement;
 
-public sealed class ServerProcessService : IServerProcessService
+public sealed partial class ServerProcessService : IServerProcessService
 {
     private readonly ConcurrentDictionary<Guid, ManagedServerProcess> _processes = new();
     private readonly ConcurrentDictionary<Guid, ServerRuntimeState> _states = new();
@@ -60,7 +60,7 @@ public sealed class ServerProcessService : IServerProcessService
 
         try
         {
-            return await StartCoreAsync(profile, cancellationToken);
+            return await StartCoreAsync(profile, cancellationToken, quiet: false);
         }
         finally
         {
@@ -68,7 +68,8 @@ public sealed class ServerProcessService : IServerProcessService
         }
     }
 
-    private async Task<OperationResult> StartCoreAsync(ServerProfile profile, CancellationToken cancellationToken)
+    /// <param name="quiet">The manager retrying behind the scenes: state changes are not news for Discord.</param>
+    private async Task<OperationResult> StartCoreAsync(ServerProfile profile, CancellationToken cancellationToken, bool quiet)
     {
         if (_processes.TryGetValue(profile.Id, out var existing) && !existing.Process.HasExited)
         {
@@ -83,16 +84,17 @@ public sealed class ServerProcessService : IServerProcessService
 
         try
         {
-            SetState(profile, ServerStatus.Starting, "Starting");
+            SetState(profile, ServerStatus.Starting, "Starting", quiet: quiet);
             await EnsureRconAsync(profile, cancellationToken);
             var useStartupScript = ShouldUseStartupScript(profile);
             var javaRuntime = await _javaRuntimeService.ResolveAsync(profile, cancellationToken);
             var resolvedJava = javaRuntime.Success ? javaRuntime.Value : null;
-            if (resolvedJava is null)
+            var recorded = useStartupScript ? await CheckRecordedLaunchAsync(profile, cancellationToken) : null;
+            if (resolvedJava is null && recorded is null)
             {
                 if (!useStartupScript)
                 {
-                    SetState(profile, ServerStatus.Offline, "Start failed");
+                    SetState(profile, ServerStatus.Offline, "Start failed", quiet: quiet);
                     return OperationResult.Fail(javaRuntime.Message);
                 }
 
@@ -103,54 +105,48 @@ public sealed class ServerProcessService : IServerProcessService
                 AppendActivity(profile, $"Java runtime could not be resolved ({javaRuntime.Message}). Starting the script with its own Java detection.");
             }
 
-            if (ShouldUseStartupScript(profile) && ResolveStartupScriptPath(profile) is { Length: > 0 } script &&
-                Path.GetDirectoryName(script) is { } scriptDirectory)
+            ProcessStartInfo startInfo;
+            LaunchAnalysis? launch = null;
+            if (recorded is not null)
             {
-                try
+                // After the first start, the pack's script is no longer needed: Java runs directly with what it used.
+                startInfo = CreateRecordedStartInfo(profile, recorded, resolvedJava);
+                AppendActivity(profile, $"Starting Java directly with the command recorded from {recorded.Script}.");
+            }
+            else
+            {
+                var analysis = await PrepareLaunchAsync(profile, resolvedJava, cancellationToken);
+                if (!analysis.Success || analysis.Value is null)
                 {
-                    if (!profile.MemoryManagedInArgsFile)
-                    {
-                        // First start under the manager: keep memory someone already set in the file.
-                        var (fileMin, fileMax) = JavaMemory.ReadUserJvmArgs(scriptDirectory);
-                        if (fileMax is not null)
-                        {
-                            profile.JavaMemoryMax = fileMax;
-                            profile.JavaMemoryMin = fileMin is not null && JavaMemory.Validate(fileMin, fileMax) is null
-                                ? fileMin
-                                : JavaMemory.ToMegabytes(profile.JavaMemoryMin) <= JavaMemory.ToMegabytes(fileMax) ? profile.JavaMemoryMin : fileMax;
-                            AppendActivity(profile, $"Using the memory from user_jvm_args.txt ({profile.JavaMemoryMin}–{profile.JavaMemoryMax}). Change it under Server Settings from now on.");
-                        }
-
-                        profile.MemoryManagedInArgsFile = true;
-                        var (min, max) = (profile.JavaMemoryMin, profile.JavaMemoryMax);
-                        await _profileRepository.UpdateAsync(profile, p =>
-                        {
-                            p.JavaMemoryMin = min;
-                            p.JavaMemoryMax = max;
-                            p.MemoryManagedInArgsFile = true;
-                        }, cancellationToken);
-                    }
-
-                    if (JavaMemory.SyncUserJvmArgs(profile, scriptDirectory))
-                    {
-                        AppendActivity(profile, $"Memory set to {profile.JavaMemoryMin}–{profile.JavaMemoryMax} in user_jvm_args.txt.");
-                    }
+                    SetState(profile, ServerStatus.Offline, "Start failed", quiet: quiet);
+                    return OperationResult.Fail(analysis.Message);
                 }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                    _logger.LogWarning(ex, "Could not update user_jvm_args.txt for {ServerName}", profile.ServerName);
-                }
+
+                launch = analysis.Value;
+                startInfo = launch.Direct is not null && resolvedJava is not null
+                    ? CreateDirectStartInfo(profile, launch, launch.Direct, resolvedJava)
+                    : CreateStartInfo(profile, resolvedJava, launch);
             }
 
-            var startInfo = CreateStartInfo(profile, resolvedJava);
             var process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
             if (!process.Start())
             {
-                SetState(profile, ServerStatus.Offline, "Failed to start");
+                SetState(profile, ServerStatus.Offline, "Failed to start", quiet: quiet);
                 return OperationResult.Fail("Process failed to start.");
             }
 
-            var managed = new ManagedServerProcess(process, profile);
+            foreach (var answer in launch?.AutoAnswers ?? [])
+            {
+                // Read by the script's question when it comes; harmless if it doesn't.
+                await process.StandardInput.WriteLineAsync(answer);
+            }
+
+            var managed = new ManagedServerProcess(process, profile)
+            {
+                RecordedStart = recorded is not null,
+                // A script run: once the server is ready, copy the Java command it used for later starts.
+                RecordWhenReady = recorded is null && useStartupScript && ProcessTree.IsScriptWrapper(process)
+            };
             _processes[profile.Id] = managed;
             RememberRunning(profile, process);
             ResetPlayers(profile, MinecraftOutputParser.ReadMaxPlayers(profile.ServerRootFolder));
@@ -162,7 +158,7 @@ public sealed class ServerProcessService : IServerProcessService
             process.BeginErrorReadLine();
             StartScriptWatch(profile, managed);
 
-            SetState(profile, ServerStatus.Online, $"Online (PID {process.Id})", process.Id, startedAt: DateTimeOffset.UtcNow);
+            SetState(profile, ServerStatus.Online, $"Online (PID {process.Id})", process.Id, startedAt: DateTimeOffset.UtcNow, quiet: quiet);
             AppendActivity(profile, "Server process started.");
             return OperationResult.Ok("Server started.");
         }
@@ -173,7 +169,7 @@ public sealed class ServerProcessService : IServerProcessService
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to start server {ServerName}", profile.ServerName);
-            SetState(profile, ServerStatus.Offline, "Start failed");
+            SetState(profile, ServerStatus.Offline, "Start failed", quiet: quiet);
             return OperationResult.Fail($"Failed to start server: {ex.Message}", ex);
         }
     }
@@ -495,6 +491,14 @@ public sealed class ServerProcessService : IServerProcessService
             return OperationResult.Fail("Server root folder does not exist.");
         }
 
+        // A folder with only a modloader installer: the start files appear when the manager runs it before starting.
+        if (!ServerFolderInspector.HasLaunchTarget(profile) || LaunchAnalyzer.Analyze(profile).Install is not null)
+        {
+            return ServerFolderInspector.HasLaunchTarget(profile)
+                ? OperationResult.Ok()
+                : OperationResult.Fail("Nothing to start: no start script or server jar is set. Use Detect under Server Settings.");
+        }
+
         var useStartupScript = ShouldUseStartupScript(profile);
         var workingDirectory = ResolveWorkingDirectory(profile, useStartupScript);
         if (!Directory.Exists(workingDirectory))
@@ -522,7 +526,7 @@ public sealed class ServerProcessService : IServerProcessService
         return OperationResult.Ok();
     }
 
-    private static ProcessStartInfo CreateStartInfo(ServerProfile profile, JavaRuntimeResolution? javaRuntime)
+    private static ProcessStartInfo CreateStartInfo(ServerProfile profile, JavaRuntimeResolution? javaRuntime, LaunchAnalysis? launch = null)
     {
         var useStartupScript = ShouldUseStartupScript(profile);
         var workingDirectory = ResolveWorkingDirectory(profile, useStartupScript);
@@ -549,7 +553,26 @@ public sealed class ServerProcessService : IServerProcessService
                     CreateNoWindow = true
                 };
                 ApplyJavaEnvironment(commandStartInfo, javaRuntime);
+                ApplyLaunchEnvironment(commandStartInfo, launch, javaRuntime);
                 return commandStartInfo;
+            }
+
+            if (extension == ".ps1")
+            {
+                var powerShellStartInfo = new ProcessStartInfo
+                {
+                    FileName = "powershell.exe",
+                    Arguments = $"-NoProfile -ExecutionPolicy Bypass -File \"{scriptPath}\"",
+                    WorkingDirectory = workingDirectory,
+                    RedirectStandardInput = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                };
+                ApplyJavaEnvironment(powerShellStartInfo, javaRuntime);
+                ApplyLaunchEnvironment(powerShellStartInfo, launch, javaRuntime);
+                return powerShellStartInfo;
             }
 
             var scriptStartInfo = new ProcessStartInfo
@@ -563,6 +586,7 @@ public sealed class ServerProcessService : IServerProcessService
                 CreateNoWindow = true
             };
             ApplyJavaEnvironment(scriptStartInfo, javaRuntime);
+            ApplyLaunchEnvironment(scriptStartInfo, launch, javaRuntime);
             return scriptStartInfo;
         }
 
@@ -629,6 +653,23 @@ public sealed class ServerProcessService : IServerProcessService
         }
 
         var exitCode = TryGetExitCode(managed.Process);
+        if (managed.RecordedStart && !managed.SawGameOutput)
+        {
+            // Java quit before Minecraft wrote a single log line: the recorded command no longer fits the files
+            // (a missing library, an args file the script would have written). Not a crash of the server: start it
+            // the way the pack does, which records the command again, without telling Discord about any of it.
+            AppendActivity(profile, $"The recorded Java command did not start the server (exit code {exitCode?.ToString() ?? "unknown"}). Starting with the start script instead; the command is recorded again once the server is ready.");
+            await _profileRepository.UpdateAsync(profile, p => p.RecordedLaunch = null, CancellationToken.None);
+            var retry = await StartWithoutNoticeAsync(profile);
+            if (!retry.Success)
+            {
+                SetState(profile, ServerStatus.Crashed, $"Crashed: {retry.Message}", lastCrashAt: DateTimeOffset.UtcNow);
+                AppendLog(profile, "activity", $"The server could not be started with its start script either: {retry.Message}");
+            }
+
+            return;
+        }
+
         if (exitCode == 0 && !ProcessTree.IsScriptWrapper(managed.Process))
         {
             // Java exits with 0 after "/stop" (an op in game, or the console): a normal stop, not a crash.
@@ -686,10 +727,12 @@ public sealed class ServerProcessService : IServerProcessService
         int? processId = null,
         DateTimeOffset? startedAt = null,
         DateTimeOffset? lastStoppedAt = null,
-        DateTimeOffset? lastCrashAt = null)
+        DateTimeOffset? lastCrashAt = null,
+        bool quiet = false)
     {
         var state = GetRuntimeState(profile);
         state.ServerName = profile.ServerName;
+        state.Quiet = quiet;
         state.Status = status;
         state.StatusMessage = message;
         if (processId.HasValue)
@@ -771,9 +814,22 @@ public sealed class ServerProcessService : IServerProcessService
             Message = message
         });
 
-        if (MinecraftOutputParser.IsServerReady(message) && _processes.TryGetValue(profile.Id, out var managed))
+        if (_processes.TryGetValue(profile.Id, out var managed))
         {
-            managed.ServerReady = true;
+            if (!managed.SawGameOutput && GameLogLine().IsMatch(message))
+            {
+                managed.SawGameOutput = true;
+            }
+
+            if (MinecraftOutputParser.IsServerReady(message))
+            {
+                managed.ServerReady = true;
+                if (managed.RecordWhenReady)
+                {
+                    managed.RecordWhenReady = false;
+                    _ = Task.Run(() => RecordLaunchAsync(profile, managed));
+                }
+            }
         }
 
         TrackPlayers(profile, message);
@@ -837,14 +893,430 @@ public sealed class ServerProcessService : IServerProcessService
         return string.IsNullOrWhiteSpace(path) ? null : path;
     }
 
+    /// <summary>
+    /// Works out how the pack starts, installs the modloader when the start files need it, takes over the pack's memory on
+    /// the first start and writes the manager's settings (memory, no script restart loop) into the pack's files.
+    /// </summary>
+    private async Task<OperationResult<LaunchAnalysis>> PrepareLaunchAsync(ServerProfile profile, JavaRuntimeResolution? java, CancellationToken cancellationToken)
+    {
+        var analysis = LaunchAnalyzer.Analyze(profile);
+        if (analysis.Install is { } install)
+        {
+            if (java is null)
+            {
+                return OperationResult<LaunchAnalysis>.Fail($"The modloader has to be installed first ({install.Reason}), which needs Java. Set Java under Server Settings.");
+            }
+
+            var installed = await RunModLoaderInstallerAsync(profile, install, java, cancellationToken);
+            if (!installed.Success)
+            {
+                return OperationResult<LaunchAnalysis>.Fail(installed.Message);
+            }
+
+            analysis = LaunchAnalyzer.Analyze(profile.ServerRootFolder, profile.UseStartupScript ? profile.StartupScriptPath : null);
+        }
+
+        if (!analysis.CanStart)
+        {
+            return OperationResult<LaunchAnalysis>.Fail(analysis.Warnings.FirstOrDefault() ?? analysis.Title);
+        }
+
+        // The analysis may pick a different start script than the profile had (e.g. run.bat the installer just wrote).
+        if (analysis.Script is { } chosen && analysis.Kind != LaunchKind.Jar &&
+            !string.Equals(Path.GetFullPath(Path.Combine(profile.ServerRootFolder, chosen)), ResolveStartupScriptPath(profile), StringComparison.OrdinalIgnoreCase))
+        {
+            AppendActivity(profile, $"Starting with {chosen}.");
+            await _profileRepository.UpdateAsync(profile, p =>
+            {
+                p.UseStartupScript = true;
+                p.StartupScriptPath = chosen;
+            }, cancellationToken);
+        }
+
+        AppendActivity(profile, $"Start: {analysis.Title}.");
+        try
+        {
+            if (!profile.MemoryManagedInArgsFile && analysis.Memory != MemorySource.NotManaged && analysis.Kind != LaunchKind.Jar)
+            {
+                // First start under the manager: keep the memory the pack's files already set.
+                var (fileMin, fileMax) = LaunchPreparer.ReadMemory(profile.ServerRootFolder, analysis);
+                if (fileMax is not null && JavaMemory.ToMegabytes(fileMax) >= 512)
+                {
+                    profile.JavaMemoryMax = fileMax;
+                    profile.JavaMemoryMin = fileMin is not null && JavaMemory.Validate(fileMin, fileMax) is null
+                        ? fileMin
+                        : JavaMemory.ToMegabytes(profile.JavaMemoryMin) <= JavaMemory.ToMegabytes(fileMax) ? profile.JavaMemoryMin : fileMax;
+                    AppendActivity(profile, $"Using the pack's memory setting ({profile.JavaMemoryMin}–{profile.JavaMemoryMax}). Change it under Server Settings from now on.");
+                }
+
+                var (min, max) = (profile.JavaMemoryMin, profile.JavaMemoryMax);
+                await _profileRepository.UpdateAsync(profile, p =>
+                {
+                    p.JavaMemoryMin = min;
+                    p.JavaMemoryMax = max;
+                    p.MemoryManagedInArgsFile = true;
+                }, cancellationToken);
+            }
+
+            foreach (var change in LaunchPreparer.Prepare(profile.ServerRootFolder, analysis, profile))
+            {
+                AppendActivity(profile, change);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _logger.LogWarning(ex, "Could not write the start settings of {ServerName}", profile.ServerName);
+            AppendActivity(profile, $"Could not write the start settings: {ex.Message}");
+        }
+
+        if (analysis.Memory == MemorySource.NotManaged)
+        {
+            AppendActivity(profile, "Memory is set inside the start script, so the memory in Server Settings is not used.");
+        }
+
+        return OperationResult<LaunchAnalysis>.Ok(analysis);
+    }
+
+    /// <summary>Starts again after a failed recorded start, without anything that would reach Discord.</summary>
+    private async Task<OperationResult> StartWithoutNoticeAsync(ServerProfile profile)
+    {
+        if (!_starting.TryAdd(profile.Id, 0))
+        {
+            return OperationResult.Fail("Server is already starting.");
+        }
+
+        try
+        {
+            return await StartCoreAsync(profile, CancellationToken.None, quiet: true);
+        }
+        finally
+        {
+            _starting.TryRemove(profile.Id, out _);
+        }
+    }
+
+    /// <summary>The recorded Java command if it still fits the server's files; otherwise clears it and returns null.</summary>
+    private async Task<RecordedLaunch?> CheckRecordedLaunchAsync(ServerProfile profile, CancellationToken cancellationToken)
+    {
+        if (profile.RecordedLaunch is not { } recorded)
+        {
+            return null;
+        }
+
+        string? problem = null;
+        if (!string.Equals(NormalizeScript(recorded.Script), NormalizeScript(profile.StartupScriptPath), StringComparison.OrdinalIgnoreCase))
+        {
+            problem = "the start script was changed";
+        }
+        else if (!Directory.Exists(recorded.WorkingDirectory))
+        {
+            problem = "its folder is gone";
+        }
+        else if (FindMissingFile(recorded.Arguments, recorded.WorkingDirectory) is { } missing)
+        {
+            problem = $"{missing} is missing";
+        }
+        else if (IsInside(recorded.JavaPath, profile.ServerRootFolder) && !File.Exists(recorded.JavaPath))
+        {
+            problem = "the pack's own Java is gone";
+        }
+
+        if (problem is null)
+        {
+            return recorded;
+        }
+
+        AppendActivity(profile, $"The recorded Java command no longer fits ({problem}). Starting with {profile.StartupScriptPath} again; the command is recorded again once the server is ready.");
+        await _profileRepository.UpdateAsync(profile, p => p.RecordedLaunch = null, cancellationToken);
+        return null;
+
+        static string NormalizeScript(string path) => path.Replace('/', '\\').Trim();
+    }
+
+    /// <summary>
+    /// Copies the Java command line the start script used, once the server is ready, so later starts can run it
+    /// directly. Nothing is recorded when it can't be read or doesn't look like a server start.
+    /// </summary>
+    private async Task RecordLaunchAsync(ServerProfile profile, ManagedServerProcess managed)
+    {
+        try
+        {
+            using var java = ProcessTree.FindServerJava(managed.Process);
+            var commandLine = java is null ? null : ProcessCommandLine.Read(java);
+            if (commandLine is not { Count: > 1 })
+            {
+                _logger.LogInformation("Could not read the Java command of {ServerName}", profile.ServerName);
+                return;
+            }
+
+            var arguments = commandLine.Skip(1).ToList();
+            var workingDirectory = ResolveWorkingDirectory(profile, useStartupScript: true);
+            var startsServer = arguments.Any(a => a is "-jar" or "-cp" or "-classpath" or "--class-path" || a.StartsWith('@')) &&
+                               !arguments.Any(a => a.Contains("installServer", StringComparison.OrdinalIgnoreCase));
+            if (!startsServer || FindMissingFile(arguments, workingDirectory) is not null)
+            {
+                _logger.LogInformation("The Java command of {ServerName} was not recorded: {Command}", profile.ServerName, string.Join(' ', commandLine));
+                return;
+            }
+
+            var recorded = new RecordedLaunch
+            {
+                Script = profile.StartupScriptPath,
+                JavaPath = commandLine[0],
+                Arguments = arguments,
+                WorkingDirectory = workingDirectory
+            };
+            var (min, max) = profile.MemoryManagedInArgsFile ? (null, null) : ReadMemory(arguments, workingDirectory);
+            await _profileRepository.UpdateAsync(profile, p =>
+            {
+                p.RecordedLaunch = recorded;
+                if (max is not null && JavaMemory.ToMegabytes(max) >= 512)
+                {
+                    p.JavaMemoryMax = max;
+                    p.JavaMemoryMin = min is not null && JavaMemory.Validate(min, max) is null ? min : max;
+                }
+
+                p.MemoryManagedInArgsFile = true;
+            }, CancellationToken.None);
+            AppendActivity(profile, $"Recorded how {profile.StartupScriptPath} starts Java. From the next start, the manager starts Java directly with it instead of running the script.");
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or System.ComponentModel.Win32Exception or UnauthorizedAccessException)
+        {
+            _logger.LogWarning(ex, "Recording the Java command of {ServerName} failed", profile.ServerName);
+        }
+    }
+
+    /// <summary>Starts Java with the recorded command, with the memory and extra arguments from Server Settings.</summary>
+    private ProcessStartInfo CreateRecordedStartInfo(ServerProfile profile, RecordedLaunch recorded, JavaRuntimeResolution? java)
+    {
+        // A Java the pack brought along (Better MC downloads its own) stays; otherwise the one matched for the server.
+        var javaPath = IsInside(recorded.JavaPath, profile.ServerRootFolder) && File.Exists(recorded.JavaPath)
+            ? recorded.JavaPath
+            : java?.ExecutablePath ?? recorded.JavaPath;
+
+        // Args files are read in order, and a later -Xmx wins: keep user_jvm_args.txt in step with Server Settings.
+        foreach (var argsFile in recorded.Arguments.Where(a => a.StartsWith('@') &&
+                     Path.GetFileName(a[1..]).Equals("user_jvm_args.txt", StringComparison.OrdinalIgnoreCase)))
+        {
+            try
+            {
+                var directory = Path.GetDirectoryName(Path.Combine(recorded.WorkingDirectory, argsFile[1..])) ?? recorded.WorkingDirectory;
+                if (JavaMemory.SyncUserJvmArgs(profile, directory))
+                {
+                    AppendActivity(profile, $"Memory set to {profile.JavaMemoryMin}–{profile.JavaMemoryMax} in user_jvm_args.txt.");
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                AppendActivity(profile, $"Could not write the memory into user_jvm_args.txt: {ex.Message}");
+            }
+        }
+
+        var arguments = new List<string> { $"-Xms{profile.JavaMemoryMin.Trim()}", $"-Xmx{profile.JavaMemoryMax.Trim()}" };
+        arguments.AddRange(profile.AdditionalJvmArguments.Split(' ', StringSplitOptions.RemoveEmptyEntries)
+            .Where(token => !token.Equals("nogui", StringComparison.OrdinalIgnoreCase)));
+        arguments.AddRange(recorded.Arguments.Where(a => !a.StartsWith("-Xms", StringComparison.Ordinal) && !a.StartsWith("-Xmx", StringComparison.Ordinal)));
+        foreach (var token in profile.AdditionalServerArguments.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (!recorded.Arguments.Any(a => a.TrimStart('-').Equals(token.TrimStart('-'), StringComparison.OrdinalIgnoreCase)))
+            {
+                arguments.Add(token);
+            }
+        }
+
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = javaPath,
+            Arguments = ProcessCommandLine.Join(arguments),
+            WorkingDirectory = recorded.WorkingDirectory,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+        ApplyJavaEnvironment(startInfo, java);
+        return startInfo;
+    }
+
+    /// <summary>The first args file (@file) or -jar jar of a Java command that doesn't exist, or null.</summary>
+    private static string? FindMissingFile(IReadOnlyList<string> arguments, string workingDirectory)
+    {
+        for (var i = 0; i < arguments.Count; i++)
+        {
+            var file = arguments[i].StartsWith('@') ? arguments[i][1..]
+                : arguments[i] == "-jar" && i + 1 < arguments.Count ? arguments[i + 1]
+                : null;
+            if (file is not null && !File.Exists(Path.Combine(workingDirectory, file)))
+            {
+                return file;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>The -Xms/-Xmx a Java command ends up with, including those in its args files (the last one wins).</summary>
+    private static (string? Min, string? Max) ReadMemory(IReadOnlyList<string> arguments, string workingDirectory)
+    {
+        string? min = null;
+        string? max = null;
+        foreach (var argument in arguments)
+        {
+            IEnumerable<string> tokens = [argument];
+            if (argument.StartsWith('@') && File.Exists(Path.Combine(workingDirectory, argument[1..])))
+            {
+                tokens = File.ReadLines(Path.Combine(workingDirectory, argument[1..]))
+                    .Where(line => !line.TrimStart().StartsWith('#'))
+                    .SelectMany(line => line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+            }
+
+            foreach (var token in tokens)
+            {
+                if (token.StartsWith("-Xms", StringComparison.Ordinal) && JavaMemory.ToMegabytes(token[4..]) is > 0)
+                {
+                    min = token[4..];
+                }
+                else if (token.StartsWith("-Xmx", StringComparison.Ordinal) && JavaMemory.ToMegabytes(token[4..]) is > 0)
+                {
+                    max = token[4..];
+                }
+            }
+        }
+
+        return (min, max);
+    }
+
+    private static bool IsInside(string path, string folder)
+    {
+        if (!Path.IsPathRooted(path) || string.IsNullOrWhiteSpace(folder))
+        {
+            return false;
+        }
+
+        var root = Path.GetFullPath(folder).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        return Path.GetFullPath(path).StartsWith(root, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>Runs "java -jar installer.jar --installServer" in the server folder and waits for it.</summary>
+    private async Task<OperationResult> RunModLoaderInstallerAsync(ServerProfile profile, LaunchInstallStep install, JavaRuntimeResolution java, CancellationToken cancellationToken)
+    {
+        SetState(profile, ServerStatus.Starting, "Installing the modloader");
+        AppendActivity(profile, $"Installing the modloader with {install.InstallerJar} ({install.Reason}). This downloads Minecraft and can take a few minutes.");
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = java.ExecutablePath,
+            Arguments = $"-jar \"{install.InstallerJar}\" --installServer",
+            WorkingDirectory = profile.ServerRootFolder,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+        using var installer = new Process { StartInfo = startInfo };
+        installer.OutputDataReceived += (_, e) => AppendProcessOutput(profile, "installer", e.Data);
+        installer.ErrorDataReceived += (_, e) => AppendProcessOutput(profile, "installer", e.Data);
+        installer.Start();
+        installer.BeginOutputReadLine();
+        installer.BeginErrorReadLine();
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromMinutes(20));
+        try
+        {
+            await installer.WaitForExitAsync(timeout.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            try { installer.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
+            if (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+
+            return OperationResult.Fail("The modloader installer did not finish within 20 minutes.");
+        }
+
+        if (installer.ExitCode != 0)
+        {
+            return OperationResult.Fail($"The modloader installer failed (exit code {installer.ExitCode}). See the log for details.");
+        }
+
+        AppendActivity(profile, "Modloader installed.");
+        SetState(profile, ServerStatus.Starting, "Starting");
+        return OperationResult.Ok();
+    }
+
+    /// <summary>Starts Java directly with the arguments a simple start script would have used.</summary>
+    private static ProcessStartInfo CreateDirectStartInfo(ServerProfile profile, LaunchAnalysis launch, DirectLaunch direct, JavaRuntimeResolution java)
+    {
+        var args = new List<string>();
+        if (direct.MemoryFromProfile)
+        {
+            args.Add($"-Xms{profile.JavaMemoryMin}");
+            args.Add($"-Xmx{profile.JavaMemoryMax}");
+        }
+
+        args.AddRange(direct.JvmArguments.Select(Quote));
+        args.AddRange(profile.AdditionalJvmArguments.Split(' ', StringSplitOptions.RemoveEmptyEntries)
+            .Where(token => !token.Equals("nogui", StringComparison.OrdinalIgnoreCase)));
+        args.AddRange(direct.MainArguments.Select(Quote));
+        if (!string.IsNullOrWhiteSpace(profile.AdditionalServerArguments))
+        {
+            args.Add(profile.AdditionalServerArguments);
+        }
+
+        var scriptDirectory = launch.Script is not null
+            ? Path.GetDirectoryName(Path.Combine(profile.ServerRootFolder, launch.Script))
+            : null;
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = java.ExecutablePath,
+            Arguments = string.Join(' ', args),
+            WorkingDirectory = !string.IsNullOrWhiteSpace(profile.WorkingDirectory)
+                ? ResolvePath(profile.WorkingDirectory, profile.ServerRootFolder)
+                : scriptDirectory ?? profile.ServerRootFolder,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+        ApplyJavaEnvironment(startInfo, java);
+        return startInfo;
+
+        static string Quote(string arg) => arg.Contains(' ') ? $"\"{arg}\"" : arg;
+    }
+
+    /// <summary>Environment variables the pack's script reads (e.g. ATM10_RESTART=false), with "{java}" replaced.</summary>
+    private static void ApplyLaunchEnvironment(ProcessStartInfo startInfo, LaunchAnalysis? launch, JavaRuntimeResolution? java)
+    {
+        if (launch is null)
+        {
+            return;
+        }
+
+        foreach (var (name, value) in launch.Environment)
+        {
+            if (value == "{java}")
+            {
+                if (java is not null)
+                {
+                    startInfo.Environment[name] = java.ExecutablePath;
+                }
+
+                continue;
+            }
+
+            startInfo.Environment[name] = value;
+        }
+    }
+
     private static void ApplyJavaEnvironment(ProcessStartInfo startInfo, JavaRuntimeResolution? javaRuntime)
     {
         if (javaRuntime is null)
         {
             return;
         }
-
-        startInfo.Environment["ATM10_JAVA"] = javaRuntime.ExecutablePath;
 
         if (string.IsNullOrWhiteSpace(javaRuntime.JavaHome))
         {
@@ -1111,6 +1583,10 @@ public sealed class ServerProcessService : IServerProcessService
         }
     }
 
+    /// <summary>A line Minecraft's logger wrote ("[12:00:00] [main/INFO] ..."), as opposed to Java's own errors.</summary>
+    [System.Text.RegularExpressions.GeneratedRegex(@"\[[^\]]*/(INFO|WARN|ERROR|DEBUG|FATAL)\]")]
+    private static partial System.Text.RegularExpressions.Regex GameLogLine();
+
     private sealed class ManagedServerProcess
     {
         public ManagedServerProcess(Process process, ServerProfile profile)
@@ -1142,5 +1618,14 @@ public sealed class ServerProcessService : IServerProcessService
         public DateTimeOffset JavaGoneSince { get; set; }
 
         public int? LastJavaExitCode { get; set; }
+
+        /// <summary>Started with the recorded Java command rather than the pack's script.</summary>
+        public bool RecordedStart { get; init; }
+
+        /// <summary>A script run whose Java command is still to be recorded once the server is ready.</summary>
+        public bool RecordWhenReady { get; set; }
+
+        /// <summary>Minecraft has written at least one log line, so Java got as far as starting the game.</summary>
+        public bool SawGameOutput { get; set; }
     }
 }

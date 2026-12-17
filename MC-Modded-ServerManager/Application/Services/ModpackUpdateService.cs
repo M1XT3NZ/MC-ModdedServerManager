@@ -236,6 +236,15 @@ public sealed class ModpackUpdateService : IModpackUpdateService
             progress?.Report(new OperationProgress { Operation = "Update", Detail = "Extracting modpack", Percent = 35 });
             await Task.Run(() => ZipFile.ExtractToDirectory(zip.Value, extracted), cancellationToken);
 
+            // Some server packs are a zip holding just another zip (Prominence II): unpack the inner one.
+            if (Directory.GetDirectories(extracted).Length == 0 && Directory.GetFiles(extracted) is [var inner] &&
+                inner.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+            {
+                var innerFolder = Path.Combine(extracted, "inner");
+                await Task.Run(() => ZipFile.ExtractToDirectory(inner, innerFolder), cancellationToken);
+                File.Delete(inner);
+            }
+
             var contentRoot = FindContentRoot(extracted);
             var manifest = await _curseForgeService.ReadManifestAsync(contentRoot, cancellationToken);
             var parsedManifest = manifest.Success && manifest.Value is not null ? manifest.Value : null;
@@ -350,6 +359,9 @@ public sealed class ModpackUpdateService : IModpackUpdateService
                 p.UseStartupScript = useScript;
                 p.StartupScriptPath = scriptPath;
                 p.ServerJarPath = jarPath;
+                // The new pack version may use another modloader version or other files: the next start runs the
+                // pack's script once more and records its Java command again.
+                p.RecordedLaunch = null;
             }, cancellationToken);
 
             // Mods added under Mods are not part of the pack: put them back (a Full update or a pack that
@@ -821,6 +833,11 @@ public sealed class ModpackUpdateService : IModpackUpdateService
 
     private static string? FindStartupScript(string root)
     {
+        if (Infrastructure.Minecraft.LaunchAnalyzer.Analyze(root) is { Script: { } analyzed, Kind: not Infrastructure.Minecraft.LaunchKind.FtbInstaller })
+        {
+            return Path.Combine(root, analyzed);
+        }
+
         var candidates = new[]
         {
             "startserver.bat",

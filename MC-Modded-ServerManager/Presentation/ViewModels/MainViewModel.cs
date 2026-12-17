@@ -582,6 +582,7 @@ public sealed partial class MainViewModel : ObservableObject
         ModSearchResults.Clear();
         ModsMessage = string.Empty;
         RefreshExtraMods();
+        RefreshLaunchInfo();
         RestartWarnings.Clear();
         AdminMessageTemplates.Clear();
         _dailyRestartTimesInput = null;
@@ -738,6 +739,7 @@ public sealed partial class MainViewModel : ObservableObject
 
         StatusMessage = detection.Describe();
         RefreshSetupSteps();
+        RefreshLaunchInfo();
     }
 
     [RelayCommand(CanExecute = nameof(HasSelectedProfile))]
@@ -2011,8 +2013,9 @@ public sealed partial class MainViewModel : ObservableObject
                 UpdateRuntimeTexts();
                 if (state.Status is ServerStatus.Online or ServerStatus.Offline or ServerStatus.Crashed)
                 {
-                    // The server may have written eula.txt or server.properties.
+                    // The server may have written eula.txt or server.properties, or installed its modloader.
                     RefreshSetupSteps();
+                    RefreshLaunchInfo();
                 }
             }
         });
@@ -2064,8 +2067,9 @@ public sealed partial class MainViewModel : ObservableObject
         }
         else if (value == 1)
         {
-            // The port may have changed in server.properties.
+            // The port may have changed in server.properties, and the start files after an install.
             RebuildAddressPlan();
+            RefreshLaunchInfo();
         }
         else if (value == ModsTabIndex)
         {
@@ -2202,6 +2206,8 @@ public sealed partial class MainViewModel : ObservableObject
         {
             RefreshSelectedProfileBindings();
             RefreshExtraMods();
+            // The start may have recorded (or dropped) the Java command.
+            RefreshLaunchInfo();
         }
     });
 

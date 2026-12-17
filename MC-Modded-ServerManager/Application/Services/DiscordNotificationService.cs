@@ -95,6 +95,11 @@ public sealed class DiscordNotificationService : BackgroundService, INotificatio
         }
 
         _lastStatus[state.ServerId] = state.Status;
+        if (state.Quiet)
+        {
+            return;
+        }
+
         var name = $"**{state.ServerName}**";
         switch (state.Status)
         {
