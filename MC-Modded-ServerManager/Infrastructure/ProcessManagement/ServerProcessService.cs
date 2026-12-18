@@ -645,14 +645,24 @@ public sealed partial class ServerProcessService : IServerProcessService
         _runningServers.Remove(profile.Id);
         managed.Tailer?.Dispose();
         managed.ScriptWatch?.Dispose();
+        // For a start script, what counts is how its Java ended, not how the script did (a script that ends with
+        // "pause" or "goto:EOF" says little about whether the server crashed).
+        var javaExitCode = managed.JavaProcess is { } java && java.HasExited ? TryGetExitCode(java) : managed.LastJavaExitCode;
         managed.JavaProcess?.Dispose();
-        if (managed.ExpectedStop)
+        int? exitCode;
+        lock (managed.StopLock)
         {
-            SetState(profile, ServerStatus.Offline, "Offline", lastStoppedAt: DateTimeOffset.UtcNow);
-            return;
+            // Holding the lock also keeps the script's Java exit handler from acting on this process any more.
+            if (managed.ExpectedStop)
+            {
+                SetState(profile, ServerStatus.Offline, "Offline", lastStoppedAt: DateTimeOffset.UtcNow);
+                return;
+            }
+
+            managed.ExpectedStop = true;
+            exitCode = managed.ScriptWatch is not null && javaExitCode is not null ? javaExitCode : TryGetExitCode(managed.Process);
         }
 
-        var exitCode = TryGetExitCode(managed.Process);
         if (managed.RecordedStart && !managed.SawGameOutput)
         {
             // Java quit before Minecraft wrote a single log line: the recorded command no longer fits the files
@@ -670,7 +680,7 @@ public sealed partial class ServerProcessService : IServerProcessService
             return;
         }
 
-        if (exitCode == 0 && !ProcessTree.IsScriptWrapper(managed.Process))
+        if (exitCode == 0)
         {
             // Java exits with 0 after "/stop" (an op in game, or the console): a normal stop, not a crash.
             AppendActivity(profile, "The server was stopped from in game or its console.");
@@ -1390,6 +1400,50 @@ public sealed partial class ServerProcessService : IServerProcessService
     /// <summary>How long a start script gets to start Java again after it exits (ATM10 waits 10 seconds).</summary>
     private static readonly TimeSpan ScriptRestartGrace = TimeSpan.FromSeconds(30);
 
+    private void WatchScriptJavaExit(ServerProfile profile, ManagedServerProcess managed, Process java)
+    {
+        try
+        {
+            java.EnableRaisingEvents = true;
+            java.Exited += (_, _) => OnScriptJavaExited(profile, managed, java);
+            if (java.HasExited)
+            {
+                OnScriptJavaExited(profile, managed, java);
+            }
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            _logger.LogDebug(ex, "Cannot watch the Java of {ServerName} for its exit", profile.ServerName);
+        }
+    }
+
+    private void OnScriptJavaExited(ServerProfile profile, ManagedServerProcess managed, Process java)
+    {
+        lock (managed.StopLock)
+        {
+            // Java exits with 0 after "/stop" (an op in game, or the console). The script would start it again (its
+            // own loop, or a pack restart setting the manager could not turn off): end the script, so stop means stop.
+            // Crashes (any other exit code) are left to the script and "Restart after a crash".
+            if (managed.ExpectedStop || !managed.ServerReady || managed.Process.HasExited || TryGetExitCode(java) != 0)
+            {
+                return;
+            }
+
+            managed.ExpectedStop = true;
+        }
+
+        ProcessTree.Suspend(managed.Process);
+        AppendActivity(profile, "The server was stopped from in game or its console; ending its start script so it does not start again.");
+        try
+        {
+            managed.Process.Kill(entireProcessTree: true);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            _logger.LogDebug(ex, "Ending the start script of {ServerName} failed", profile.ServerName);
+        }
+    }
+
     private void StartScriptWatch(ServerProfile profile, ManagedServerProcess managed)
     {
         if (ProcessTree.IsScriptWrapper(managed.Process))
@@ -1427,6 +1481,11 @@ public sealed partial class ServerProcessService : IServerProcessService
             }
 
             managed.JavaProcess = current;
+            if (current is not null)
+            {
+                WatchScriptJavaExit(profile, managed, current);
+            }
+
             if (previous is null)
             {
                 if (current is not null && managed.WaitingForScriptRestart)
@@ -1598,6 +1657,8 @@ public sealed partial class ServerProcessService : IServerProcessService
         public Process Process { get; }
         public ServerProfile Profile { get; }
         public bool ExpectedStop { get; set; }
+
+        public object StopLock { get; } = new();
         public TaskCompletionSource? PendingPlayerList { get; set; }
 
         /// <summary>Started by an earlier run of the manager: no console pipes, commands go over RCON.</summary>
