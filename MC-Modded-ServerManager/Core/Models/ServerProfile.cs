@@ -95,6 +95,23 @@ public sealed class ServerRuntimeState
     public DateTimeOffset? StartedAt { get; set; }
     public DateTimeOffset? LastStoppedAt { get; set; }
     public DateTimeOffset? LastCrashAt { get; set; }
+
+    /// <summary>
+    /// What "restart every X hours" counts from: the last start by a person or by the schedule. Restarts after a crash
+    /// keep it, so the schedule stays on the same times.
+    /// </summary>
+    public DateTimeOffset? ScheduleAnchor { get; set; }
+
+    /// <summary>When the server printed its "Done (...)!" line in the current run; null while it is still starting.</summary>
+    public DateTimeOffset? ReadyAt { get; set; }
+
+    /// <summary>What the app shows: a server that is running but still loading shows as Starting.</summary>
+    public ServerStatus DisplayStatus => Status == ServerStatus.Online && ReadyAt is null ? ServerStatus.Starting : Status;
+
+    /// <summary>For the last crash: what ended it ("exit code 1"), and what the manager does next.</summary>
+    public string? CrashReason { get; set; }
+    public string? CrashFollowUp { get; set; }
+
     public string LastRestartReason { get; set; } = string.Empty;
     public int? ProcessId { get; set; }
     public string StatusMessage { get; set; } = "Offline";

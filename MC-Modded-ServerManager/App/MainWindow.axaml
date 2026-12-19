@@ -124,8 +124,8 @@
                         <StackPanel Orientation="Horizontal" Spacing="10">
                             <Border Classes="pill">
                                 <StackPanel Orientation="Horizontal" Spacing="6">
-                                    <Ellipse Classes="dot" Fill="{Binding SelectedRuntimeState.Status, Converter={x:Static conv:StatusToBrushConverter.Instance}}" />
-                                    <TextBlock Text="{Binding SelectedRuntimeState.Status, TargetNullValue=Offline}" FontSize="12" FontWeight="SemiBold" />
+                                    <Ellipse Classes="dot" Fill="{Binding SelectedRuntimeState.DisplayStatus, Converter={x:Static conv:StatusToBrushConverter.Instance}}" />
+                                    <TextBlock Text="{Binding SelectedRuntimeState.DisplayStatus, TargetNullValue=Offline}" FontSize="12" FontWeight="SemiBold" />
                                 </StackPanel>
                             </Border>
                             <TextBlock Text="{Binding UptimeText}" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource AccentAltBrush}" VerticalAlignment="Center" IsVisible="{Binding UptimeText, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />

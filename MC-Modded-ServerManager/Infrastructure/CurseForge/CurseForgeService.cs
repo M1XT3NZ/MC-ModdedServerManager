@@ -360,6 +360,31 @@ public sealed partial class CurseForgeService : ICurseForgeService
         }
 
         var destination = Path.Combine(destinationFolder, string.IsNullOrWhiteSpace(file.FileName) ? $"{file.FileId}.zip" : file.FileName);
+        // A pack built from its manifest downloads hundreds of files: one dropped connection must not fail it all.
+        for (var attempt = 1; ; attempt++)
+        {
+            var result = await DownloadOnceAsync(apiKey, file, downloadUrl, destination, destinationFolder, progress, cancellationToken);
+            if (result.Success || attempt == DownloadAttempts || !result.Transient)
+            {
+                return result.Result;
+            }
+
+            _logger.LogInformation("Download of {File} failed ({Message}); trying again", file.FileName, result.Result.Message);
+            await Task.Delay(TimeSpan.FromSeconds(2 * attempt), cancellationToken);
+        }
+    }
+
+    private const int DownloadAttempts = 3;
+
+    private async Task<(bool Success, bool Transient, OperationResult<string> Result)> DownloadOnceAsync(
+        string apiKey,
+        CurseForgeModpackFile file,
+        string downloadUrl,
+        string destination,
+        string destinationFolder,
+        IProgress<OperationProgress>? progress,
+        CancellationToken cancellationToken)
+    {
         try
         {
             using var request = new HttpRequestMessage(HttpMethod.Get, downloadUrl);
@@ -368,7 +393,12 @@ public sealed partial class CurseForgeService : ICurseForgeService
             using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
             if ((int)response.StatusCode == 429)
             {
-                return OperationResult<string>.Fail("CurseForge API rate limit reached. Try again later.");
+                return (false, false, OperationResult<string>.Fail("CurseForge API rate limit reached. Try again later."));
+            }
+
+            if ((int)response.StatusCode >= 500)
+            {
+                return (false, true, OperationResult<string>.Fail($"CurseForge's download server answered {(int)response.StatusCode}."));
             }
 
             if (!response.IsSuccessStatusCode)
@@ -376,7 +406,7 @@ public sealed partial class CurseForgeService : ICurseForgeService
                 var body = await response.Content.ReadAsStringAsync(cancellationToken);
                 var message = CreateHttpErrorMessage(response.StatusCode, downloadUrl, body);
                 var manual = await TryUseManualDownloadAsync(apiKey, file, destinationFolder, message, progress, cancellationToken);
-                return manual.Success ? manual : OperationResult<string>.Fail(manual.Message);
+                return (manual.Success, false, manual.Success ? manual : OperationResult<string>.Fail(manual.Message));
             }
 
             var total = response.Content.Headers.ContentLength ?? file.FileLength;
@@ -407,11 +437,12 @@ public sealed partial class CurseForgeService : ICurseForgeService
             }
 
             var validation = await ValidateDownloadedFileAsync(destination, file, cancellationToken);
+            // A cut-off download fails the size/hash check: worth another try.
             return validation.Success
-                ? OperationResult<string>.Ok(destination, "File downloaded.")
-                : OperationResult<string>.Fail(validation.Message);
+                ? (true, false, OperationResult<string>.Ok(destination, "File downloaded."))
+                : (false, true, OperationResult<string>.Fail(validation.Message));
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             TryDeleteFile(destination);
             throw;
@@ -419,7 +450,9 @@ public sealed partial class CurseForgeService : ICurseForgeService
         catch (Exception ex)
         {
             TryDeleteFile(destination);
-            return OperationResult<string>.Fail($"Download failed: {ex.Message}", ex);
+            // Network errors and timeouts (HttpClient reports a timeout as a cancellation) are worth another try.
+            var transient = ex is HttpRequestException or IOException or TaskCanceledException;
+            return (false, transient, OperationResult<string>.Fail($"Download failed: {ex.Message}", ex));
         }
     }
 

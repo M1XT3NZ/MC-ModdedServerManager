@@ -27,9 +27,9 @@ public sealed partial class ServerListItem : ObservableObject
     public void Refresh(ServerRuntimeState state)
     {
         Name = Profile.ServerName;
-        Status = state.Status;
+        Status = state.DisplayStatus;
         Detail = state.Status == ServerStatus.Online && state.OnlinePlayers is not null
             ? $"Online · {state.PlayerSummary} players"
-            : state.Status.ToString();
+            : state.DisplayStatus == ServerStatus.Starting && state.Status == ServerStatus.Online ? "Loading" : state.DisplayStatus.ToString();
     }
 }

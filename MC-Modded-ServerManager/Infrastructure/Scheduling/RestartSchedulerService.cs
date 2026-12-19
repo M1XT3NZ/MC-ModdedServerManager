@@ -70,7 +70,8 @@ public sealed class RestartSchedulerService : BackgroundService, IRestartSchedul
 
         if (profile.RestartSchedule.RestartEveryXHoursEnabled)
         {
-            var anchor = state.StartedAt?.ToLocalTime() ?? now;
+            // Counted from the last start by a person or the schedule; a restart after a crash keeps the times.
+            var anchor = (state.StartedAt is null ? null : state.ScheduleAnchor ?? state.StartedAt)?.ToLocalTime() ?? now;
             var interval = TimeSpan.FromHours(Math.Max(1, profile.RestartSchedule.RestartEveryHours));
             var candidate = anchor;
             while (candidate <= now)
@@ -90,6 +91,13 @@ public sealed class RestartSchedulerService : BackgroundService, IRestartSchedul
         if (profile.RestartSchedule.RestartOnlyIfOnline && state.Status != ServerStatus.Online)
         {
             return OperationResult.Ok("Restart skipped because the server is not online.");
+        }
+
+        if (state.Status == ServerStatus.Online && state.ReadyAt is null)
+        {
+            // It is still loading (for example right after a restart after a crash): restarting it now only costs
+            // another few minutes of loading.
+            return OperationResult.Ok("Restart skipped because the server is still starting.");
         }
 
         _logger.LogInformation("Starting scheduled restart for {ServerName}: {Reason}", profile.ServerName, reason);
@@ -189,6 +197,9 @@ public sealed class RestartSchedulerService : BackgroundService, IRestartSchedul
                 var result = await RunRestartSequenceAsync(profile, "Scheduled restart", cancellationToken);
                 if (result.Success)
                 {
+                    // Count the next "every X hours" from when this restart was due, not from when the server came
+                    // back after its stop and backup, so the times don't drift later with every restart.
+                    _serverProcessService.GetRuntimeState(profile).ScheduleAnchor = due;
                     _logger.LogInformation("Scheduled restart of {ServerName}: {Message}", profile.ServerName, result.Message);
                 }
                 else
@@ -215,7 +226,9 @@ public sealed class RestartSchedulerService : BackgroundService, IRestartSchedul
             var key = $"{profile.Id:N}:{next.Value.UtcDateTime:O}:{warning.SecondsBeforeRestart}";
             // Only warnings whose moment just arrived: starting the manager 10 minutes before a restart must not
             // send the 30, 15 and 10 minute warnings all at once.
-            if (now >= warningAt && now - warningAt < TimeSpan.FromSeconds(90) && now < next.Value && _sentWarnings.Add(key))
+            // Not while the server is still loading: nobody is on it yet, and the restart itself is skipped then.
+            if (now >= warningAt && now - warningAt < TimeSpan.FromSeconds(90) && now < next.Value &&
+                _serverProcessService.GetRuntimeState(profile).ReadyAt is not null && _sentWarnings.Add(key))
             {
                 await _adminMessageService.BroadcastAsync(
                     profile,

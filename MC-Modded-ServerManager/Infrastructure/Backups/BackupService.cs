@@ -41,6 +41,13 @@ public sealed class BackupService : IBackupService
         IProgress<OperationProgress>? progress,
         CancellationToken cancellationToken)
     {
+        var state = _processes.GetRuntimeState(profile);
+        if (state.Status == ServerStatus.Online && state.ReadyAt is null)
+        {
+            // While loading, the world is being written and the server ignores "save-off" until it is done.
+            return OperationResult<BackupEntry>.Fail("The server is still starting. Make the backup once it is online, or stop it first.");
+        }
+
         // A running server keeps writing region files; pause its saving so the backup is consistent.
         var paused = await PauseSavingAsync(profile, progress, cancellationToken);
         OperationResult<BackupEntry> result;
@@ -406,7 +413,8 @@ public sealed class BackupService : IBackupService
     public Task EnforceRetentionAsync(ServerProfile profile, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var keepLast = Math.Max(0, profile.Backup.KeepLastBackups);
+        // Never 0: the newest backup always stays, like in the second folder.
+        var keepLast = Math.Max(1, profile.Backup.KeepLastBackups);
         var olderThanDays = Math.Max(0, profile.Backup.DeleteBackupsOlderThanDays);
 
         lock (_gate)
@@ -425,7 +433,7 @@ public sealed class BackupService : IBackupService
             if (olderThanDays > 0)
             {
                 var cutoff = DateTimeOffset.UtcNow.AddDays(-olderThanDays);
-                foreach (var backup in backups.Where(entry => entry.CreatedAt < cutoff))
+                foreach (var backup in backups.Skip(1).Where(entry => entry.CreatedAt < cutoff))
                 {
                     toDelete.Add(backup.Id);
                 }

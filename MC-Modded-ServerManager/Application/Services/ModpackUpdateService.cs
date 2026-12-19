@@ -186,6 +186,7 @@ public sealed class ModpackUpdateService : IModpackUpdateService
         Directory.CreateDirectory(stagingServer);
 
         string? rollbackFolder = null;
+        IReadOnlyList<FileChangePreview> appliedChanges = [];
         var wasRunning = false;
         var stopped = false;
         var restarted = false;
@@ -326,6 +327,7 @@ public sealed class ModpackUpdateService : IModpackUpdateService
             }
 
             rollbackFolder = CreateRollbackFolder(profile);
+            appliedChanges = changes;
             progress?.Report(new OperationProgress { Operation = "Update", Detail = "Applying update", Percent = 75 });
             ApplyChanges(profile.ServerRootFolder, stagingServer, rollbackFolder, changes, profile, cancellationToken);
             WritePackFileList(profile.ServerRootFolder, stagingServer);
@@ -396,7 +398,7 @@ public sealed class ModpackUpdateService : IModpackUpdateService
             _logger.LogError(ex, "Update failed for {ServerName}", profile.ServerName);
             if (!string.IsNullOrWhiteSpace(rollbackFolder))
             {
-                TryRestoreRollback(profile.ServerRootFolder, rollbackFolder);
+                TryRestoreRollback(profile.ServerRootFolder, rollbackFolder, appliedChanges);
             }
 
             return OperationResult<ModpackUpdateResult>.Fail($"Update failed and rollback was attempted: {ex.Message}", ex);
@@ -886,19 +888,45 @@ public sealed class ModpackUpdateService : IModpackUpdateService
         return rollback;
     }
 
-    private static void TryRestoreRollback(string currentRoot, string rollbackRoot)
+    private void TryRestoreRollback(string currentRoot, string rollbackRoot, IReadOnlyList<FileChangePreview> changes)
     {
         if (!Directory.Exists(rollbackRoot))
         {
             return;
         }
 
+        // Files the update added are not in the rollback folder: remove them, or a new mod jar would sit next to
+        // the restored old one and the server would refuse to start with the same mod twice.
+        foreach (var added in changes.Where(change => change.ChangeKind == FileChangeKind.Added))
+        {
+            var target = Path.Combine(currentRoot, added.RelativePath);
+            try
+            {
+                if (File.Exists(target))
+                {
+                    File.Delete(target);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _logger.LogWarning(ex, "Rollback could not remove {File}, which the failed update added", added.RelativePath);
+            }
+        }
+
         foreach (var file in Directory.EnumerateFiles(rollbackRoot, "*", SearchOption.AllDirectories))
         {
             var relative = Path.GetRelativePath(rollbackRoot, file);
             var target = Path.Combine(currentRoot, relative);
-            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-            File.Copy(file, target, overwrite: true);
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                File.Copy(file, target, overwrite: true);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Keep restoring the rest; the update result already reports the failure.
+                _logger.LogWarning(ex, "Rollback could not restore {File}", relative);
+            }
         }
     }
 

@@ -157,7 +157,7 @@ The key is stored using Windows DPAPI for the current Windows user. It is not ha
      - **Check and apply at scheduled restarts**: installs updates during scheduled restarts.
 5. Use **Check for Updates**, **Preview**, or **Update Now**.
 
-Updates are downloaded to a temp folder, extracted into staging and compared against the current server folder while the server keeps running. Only then is the server stopped, backed up and updated, so a failed download or a preview never takes it offline. If the update fails after the server was stopped, the changed files are rolled back and the server is started again. **Update Now** on a server that is already current does nothing.
+Updates are downloaded to a temp folder, extracted into staging and compared against the current server folder while the server keeps running. Only then is the server stopped, backed up and updated, so a failed download or a preview never takes it offline. If the update fails after the server was stopped, the changed files are rolled back and the server is started again. **Update Now** on a server that is already current does nothing. A download that fails on a network error or a CurseForge server error is tried up to 3 times.
 
 How the server files are chosen:
 
@@ -222,9 +222,18 @@ The restart sequence saves the server, stops it gracefully, creates an optional 
 
 Times are 24-hour times of day (`4`, `04:00`, `16:30`); anything else is shown as an error under the field and not saved. Countdown warnings are sent as their moment arrives, so starting the manager shortly before a restart doesn't send all earlier warnings at once. A restart missed by more than five minutes (manager closed, PC asleep) is skipped rather than run late.
 
+**Restart every X hours** counts from the last time you started the server (or from when the last scheduled restart was due). A restart after a crash doesn't reset it, so the restarts stay on the same times, and neither does closing and reopening the manager.
+
 ## Crashes
 
-With **Restart on crash**, a crashed server is started again after 5 seconds. A server that crashes more than 3 times within 10 minutes is left stopped, with a note in the log, so a broken mod or config can't cause an endless restart loop. A server launched directly with Java that exits with code 0 (an op typing `/stop`) counts as stopped, not crashed.
+With **Restart on crash**, a crashed server is started again after 5 seconds. So a broken mod or config can't cause an endless restart loop, the server is left stopped, with a note in the log and on Discord, when it crashes:
+
+- more than 3 times within 10 minutes, or
+- 3 times in a row before it finished starting. A big modpack takes minutes to load, so it would never reach the first limit.
+
+If the restart itself fails, that is reported too. A server that exits with code 0 (an op typing `/stop`) counts as stopped, not crashed.
+
+**Stop while the server is still loading:** Minecraft only reads `stop` once it has finished loading. The manager waits for that, up to 15 minutes on top of the stop timeout, and the server then saves and stops by itself. Before Minecraft starts loading (a modloader install, for example) there is no world to save, so the manager ends it right away. While the server is still loading, scheduled restarts are skipped, and restart warnings and random admin messages wait until it is online. A backup asks you to wait, or to stop the server first. If the manager itself restarts during loading, it reads the server's `logs/latest.log` to tell whether it has finished starting.
 
 ## Random Admin Messages
 
@@ -261,7 +270,7 @@ servername_yyyy-MM-dd_HH-mm-ss.zip
 
 Restore requires confirmation and a stopped server. It first backs up the current state, then replaces each world in the backup as a whole (so chunks created after the backup don't remain) and overwrites the other files the backup contains.
 
-**Also copy each backup to** (in **Backups**) puts a second copy on another drive or a network share such as `\\nas\backups`, in a subfolder named after the server. The copy is written under a temporary name and renamed when complete, and the same retention rules apply there. If the copy fails, the backup itself is kept and the failure is reported (and sent to Discord when enabled).
+**Also copy each backup to** (in **Backups**) puts a second copy on another drive or a network share such as `\\nas\backups`, in a subfolder named after the server. The copy is written under a temporary name and renamed when complete, and the same retention rules apply there. The newest backup is always kept, even when it is older than the age limit. If the copy fails, the backup itself is kept and the failure is reported (and sent to Discord when enabled).
 
 Before a backup, the manager checks for free space on the backup drive (about the size of the last backup, plus some room). Before a modpack update it needs about 3 GB free on the server drive and in the app's temp folder; this is checked before the server is stopped.
 
@@ -273,7 +282,7 @@ Before a modpack update overwrites or removes a file, the previous file is copie
 %APPDATA%\ModdedMinecraftServerManager\rollbacks\{profile id}\yyyy-MM-dd_HH-mm-ss
 ```
 
-If an update fails during apply, the manager attempts to copy files from that rollback folder back into the server root. The newest 5 rollbacks per server are kept. Older versions put rollbacks in `update-rollbacks` inside the server folder; those can be deleted.
+If an update fails during apply, the manager copies the files from that rollback folder back into the server root and removes the files the update had already added, so no mod ends up in `mods` twice. The newest 5 rollbacks per server are kept. Older versions put rollbacks in `update-rollbacks` inside the server folder; those can be deleted.
 
 ## Tray and Startup
 
@@ -342,14 +351,21 @@ On the first start under the manager, memory already set in the pack's files is 
 Some server packs start through a script that restarts Java whenever it exits. ATM10's `startserver.bat` does this unless the environment variable `ATM10_RESTART` is `false`. NeoForge's `run.bat` instead waits at `pause` once Java exits. Both would defeat a normal stop, so for servers started through a script the manager watches the Java process under the script:
 
 - **Stop / Restart:** the script is paused first so it can't start Java again, `stop` is sent, the manager waits for Java to save and exit, then ends the script.
-- **Crashes:** the script's own restart is left in place. When Java exits without the manager stopping it and the script starts it again, the manager logs it, shows the crash, and reports it to Discord. A clean exit (exit code 0, e.g. an op typing `/stop`) is logged but not counted as a crash.
+- **`/stop` in game or in the console:** Java exits with code 0. The manager ends the script right away, so it can't start Java again, and the server stays offline.
+- **Crashes:** the script's own restart is left in place. When Java crashes and the script starts it again, the manager logs it, shows the crash, and reports it to Discord.
 - **Scripts that don't restart** (`run.bat` waiting at `pause`): after 30 seconds without a new Java process, the manager ends the script. A crash then counts as a crash (with **Restart on crash** if enabled), and a clean exit counts as stopped.
 
 ## Discord Notifications
 
 In **App Settings → Discord notifications**, paste a channel webhook URL (in Discord: **Channel settings → Integrations → Webhooks → New Webhook → Copy Webhook URL**), choose the events, and use **Send Test**. **Save Settings** to turn them on.
 
-Events: a server starts, stops or restarts; a server crashes; a player joins or leaves (off by default); a modpack is installed or updated, or an update fails; a backup fails. Reconnecting after the manager restarts is not reported as a start. Messages are queued and sent in the background, so a slow or unreachable Discord never delays a server.
+Events: a server is online, stops or restarts; a server crashes; a player joins or leaves (off by default); a modpack is installed or updated, or an update fails; a backup fails. Reconnecting after the manager restarts is not reported as a start.
+
+Times are Discord timestamps, so everyone sees them in their own time zone:
+
+- **Online** is posted once the server is ready for players (its `Done (...)!` line), with the time it was started and how long it took. A big modpack can take minutes.
+- **Stopped** and **crashed** say when, and how long the server was online, or that it was still starting.
+- **Crashed** also says what the manager does next: restart it in 5 seconds, leave it offline (**Restart after a crash** is off), or give up after 4 crashes within 10 minutes. A restart after a crash is posted as **back online after the crash**. Messages are queued and sent in the background, so a slow or unreachable Discord never delays a server.
 
 ## Updating the Manager
 

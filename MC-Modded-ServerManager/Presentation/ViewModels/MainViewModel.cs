@@ -2251,7 +2251,7 @@ public sealed partial class MainViewModel : ObservableObject
             ? $"Up {FormatDuration(state.Uptime)}"
             : string.Empty;
         PlayersText = state is null || state.OnlinePlayers is null
-            ? (state?.Status == ServerStatus.Online ? "Waiting for the player list" : "Server offline")
+            ? (state?.Status == ServerStatus.Online ? (state.ReadyAt is null ? "Still loading" : "Waiting for the player list") : "Server offline")
             : state.Players.Count > 0
                 ? string.Join(", ", state.Players)
                 : "Nobody online";

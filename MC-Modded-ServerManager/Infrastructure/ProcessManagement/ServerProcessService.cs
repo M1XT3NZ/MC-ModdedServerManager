@@ -141,6 +141,16 @@ public sealed partial class ServerProcessService : IServerProcessService
                 await process.StandardInput.WriteLineAsync(answer);
             }
 
+            // A restart after a crash (and the quiet retry of a start) keeps the restart schedule on its times.
+            var startedAt = DateTimeOffset.UtcNow;
+            var crashRestart = _crashRestarts.TryRemove(profile.Id, out _);
+            if (!crashRestart && !quiet)
+            {
+                _startupCrashes.TryRemove(profile.Id, out _);
+            }
+
+            var keepScheduleAnchor = crashRestart || quiet;
+            var scheduleAnchor = keepScheduleAnchor && GetRuntimeState(profile).ScheduleAnchor is { } anchor ? anchor : startedAt;
             var managed = new ManagedServerProcess(process, profile)
             {
                 RecordedStart = recorded is not null,
@@ -148,7 +158,7 @@ public sealed partial class ServerProcessService : IServerProcessService
                 RecordWhenReady = recorded is null && useStartupScript && ProcessTree.IsScriptWrapper(process)
             };
             _processes[profile.Id] = managed;
-            RememberRunning(profile, process);
+            RememberRunning(profile, process, startedAt, scheduleAnchor);
             ResetPlayers(profile, MinecraftOutputParser.ReadMaxPlayers(profile.ServerRootFolder));
 
             process.OutputDataReceived += (_, e) => AppendProcessOutput(profile, "stdout", e.Data);
@@ -158,7 +168,8 @@ public sealed partial class ServerProcessService : IServerProcessService
             process.BeginErrorReadLine();
             StartScriptWatch(profile, managed);
 
-            SetState(profile, ServerStatus.Online, $"Online (PID {process.Id})", process.Id, startedAt: DateTimeOffset.UtcNow, quiet: quiet);
+            SetState(profile, ServerStatus.Online, $"Loading (PID {process.Id})", process.Id, startedAt: startedAt, quiet: quiet,
+                keepScheduleAnchor: keepScheduleAnchor);
             AppendActivity(profile, "Server process started.");
             return OperationResult.Ok("Server started.");
         }
@@ -217,10 +228,34 @@ public sealed partial class ServerProcessService : IServerProcessService
                 await SendCommandAsync(profile, "save-all", cancellationToken);
             }
 
+            var timeout = options.Timeout;
+            if (!managed.ServerReady && !managed.Reconnected)
+            {
+                if (!managed.SawGameOutput)
+                {
+                    // Minecraft hasn't started yet (a modloader install, the script's own checks): no world to save.
+                    AppendActivity(profile, "The server had not started loading yet; ending it.");
+                    foreach (var java in javaProcesses)
+                    {
+                        java.Dispose();
+                    }
+
+                    managed.Process.Kill(entireProcessTree: true);
+                    await managed.Process.WaitForExitAsync(cancellationToken);
+                    SetState(profile, ServerStatus.Offline, "Offline", lastStoppedAt: DateTimeOffset.UtcNow);
+                    return OperationResult.Ok("Server stopped.");
+                }
+
+                // Minecraft only reads "stop" once it has finished loading, which for a big modpack takes minutes.
+                // It then saves and exits by itself, so wait for that instead of giving up after the usual timeout.
+                timeout += StillLoadingStopAllowance;
+                AppendActivity(profile, "The server is still loading; it stops as soon as it has finished.");
+            }
+
             await SendCommandAsync(profile, "stop", cancellationToken);
 
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeoutCts.CancelAfter(options.Timeout);
+            timeoutCts.CancelAfter(timeout);
             try
             {
                 if (javaProcesses.Count > 0)
@@ -272,6 +307,9 @@ public sealed partial class ServerProcessService : IServerProcessService
             return OperationResult.Fail($"Failed to stop server: {ex.Message}", ex);
         }
     }
+
+    /// <summary>Extra time a stop gets while the server is still loading (it reads "stop" only once it is done).</summary>
+    private static readonly TimeSpan StillLoadingStopAllowance = TimeSpan.FromMinutes(15);
 
     public async Task<OperationResult> RestartAsync(ServerProfile profile, CancellationToken cancellationToken)
     {
@@ -673,7 +711,8 @@ public sealed partial class ServerProcessService : IServerProcessService
             var retry = await StartWithoutNoticeAsync(profile);
             if (!retry.Success)
             {
-                SetState(profile, ServerStatus.Crashed, $"Crashed: {retry.Message}", lastCrashAt: DateTimeOffset.UtcNow);
+                SetState(profile, ServerStatus.Crashed, $"Crashed: {retry.Message}", lastCrashAt: DateTimeOffset.UtcNow,
+                    crashReason: retry.Message, crashFollowUp: "The start script could not start it either.");
                 AppendLog(profile, "activity", $"The server could not be started with its start script either: {retry.Message}");
             }
 
@@ -689,46 +728,92 @@ public sealed partial class ServerProcessService : IServerProcessService
         }
 
         var exit = exitCode is { } code ? $"exit code {code}" : "an unknown exit code";
-        SetState(profile, ServerStatus.Crashed, $"Crashed with {exit}", lastCrashAt: DateTimeOffset.UtcNow);
-        AppendLog(profile, "activity", $"Server crashed with {exit}.");
+        var crashedAt = DateTimeOffset.UtcNow;
 
+        // A big modpack takes minutes to load, so a pack that crashes while loading never reaches the time-window
+        // limit below. Crashes in a row before the server finished starting are counted on their own.
+        var wasReady = GetRuntimeState(profile).ReadyAt is not null;
+        var startupCrashes = wasReady ? 0 : _startupCrashes.AddOrUpdate(profile.Id, 1, (_, count) => count + 1);
+        if (wasReady)
+        {
+            _startupCrashes.TryRemove(profile.Id, out _);
+        }
+
+        // Decide what happens next before reporting the crash, so the report (and Discord) can say it.
+        string status;
+        string followUp;
+        var restart = false;
         if (!profile.AutoRestartOnCrash)
+        {
+            status = $"Crashed with {exit}";
+            followUp = "\"Restart after a crash\" is off, so it stays offline.";
+        }
+        else
+        {
+            // A server that crashes on every start (a broken mod, a bad config) would otherwise restart forever.
+            var recent = _crashTimes.GetOrAdd(profile.Id, _ => new Queue<DateTimeOffset>());
+            lock (recent)
+            {
+                recent.Enqueue(crashedAt);
+                while (recent.Count > 0 && crashedAt - recent.Peek() > CrashLoopWindow)
+                {
+                    recent.Dequeue();
+                }
+
+                if (startupCrashes >= MaxStartupCrashes)
+                {
+                    recent.Clear();
+                    _startupCrashes.TryRemove(profile.Id, out _);
+                    status = $"Crashed {MaxStartupCrashes} times in a row while starting; not restarting it again. Check the log for the cause.";
+                    followUp = $"It crashed {MaxStartupCrashes} times in a row before it finished starting, so it is not restarted again. Check the log for the cause.";
+                }
+                else if (recent.Count > MaxCrashRestarts)
+                {
+                    recent.Clear();
+                    _startupCrashes.TryRemove(profile.Id, out _);
+                    status = $"Crashed {MaxCrashRestarts + 1} times within {CrashLoopWindow.TotalMinutes:0} minutes; not restarting it again. Check the log for the cause.";
+                    followUp = $"It crashed {MaxCrashRestarts + 1} times within {CrashLoopWindow.TotalMinutes:0} minutes, so it is not restarted again. Check the log for the cause.";
+                }
+                else
+                {
+                    status = $"Crashed with {exit}; restarting in {CrashRestartDelay.TotalSeconds:0} seconds";
+                    followUp = $"Restarting it in {CrashRestartDelay.TotalSeconds:0} seconds.";
+                    restart = true;
+                }
+            }
+        }
+
+        SetState(profile, ServerStatus.Crashed, status, lastCrashAt: crashedAt, crashReason: exit, crashFollowUp: followUp);
+        AppendLog(profile, "activity", $"Server crashed with {exit}. {followUp}");
+        if (!restart)
         {
             return;
         }
 
-        // A server that crashes on every start (a broken mod, a bad config) would otherwise restart forever.
-        var recent = _crashTimes.GetOrAdd(profile.Id, _ => new Queue<DateTimeOffset>());
-        lock (recent)
-        {
-            var now = DateTimeOffset.UtcNow;
-            recent.Enqueue(now);
-            while (recent.Count > 0 && now - recent.Peek() > CrashLoopWindow)
-            {
-                recent.Dequeue();
-            }
-
-            if (recent.Count > MaxCrashRestarts)
-            {
-                recent.Clear();
-                var message = $"Crashed {MaxCrashRestarts + 1} times within {CrashLoopWindow.TotalMinutes:0} minutes; not restarting it again. Check the log for the cause.";
-                SetState(profile, ServerStatus.Crashed, message);
-                AppendLog(profile, "activity", message);
-                return;
-            }
-        }
-
-        await Task.Delay(TimeSpan.FromSeconds(5));
+        await Task.Delay(CrashRestartDelay);
         // Someone may have started (or deleted) it during the delay.
         if (!_processes.ContainsKey(profile.Id) && GetRuntimeState(profile).Status == ServerStatus.Crashed)
         {
-            await StartAsync(profile, CancellationToken.None);
+            _crashRestarts[profile.Id] = 0;
+            var restarted = await StartAsync(profile, CancellationToken.None);
+            _crashRestarts.TryRemove(profile.Id, out _);
+            if (!restarted.Success && GetRuntimeState(profile).Status != ServerStatus.Online)
+            {
+                // Otherwise it would just sit there Offline, and Discord would never hear that it is down for good.
+                AppendLog(profile, "activity", $"Restarting the server after the crash failed: {restarted.Message}");
+                SetState(profile, ServerStatus.Crashed, $"Restart after the crash failed: {restarted.Message}", lastCrashAt: DateTimeOffset.UtcNow,
+                    crashReason: "the restart after the crash failed", crashFollowUp: $"{restarted.Message} It stays offline.");
+            }
         }
     }
 
     private const int MaxCrashRestarts = 3;
+    private const int MaxStartupCrashes = 3;
+    private readonly ConcurrentDictionary<Guid, int> _startupCrashes = new();
+    private static readonly TimeSpan CrashRestartDelay = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan CrashLoopWindow = TimeSpan.FromMinutes(10);
     private readonly ConcurrentDictionary<Guid, Queue<DateTimeOffset>> _crashTimes = new();
+    private readonly ConcurrentDictionary<Guid, byte> _crashRestarts = new();
 
     private void SetState(
         ServerProfile profile,
@@ -738,7 +823,11 @@ public sealed partial class ServerProcessService : IServerProcessService
         DateTimeOffset? startedAt = null,
         DateTimeOffset? lastStoppedAt = null,
         DateTimeOffset? lastCrashAt = null,
-        bool quiet = false)
+        bool quiet = false,
+        string? crashReason = null,
+        string? crashFollowUp = null,
+        bool keepScheduleAnchor = false,
+        DateTimeOffset? readyAt = null)
     {
         var state = GetRuntimeState(profile);
         state.ServerName = profile.ServerName;
@@ -752,7 +841,13 @@ public sealed partial class ServerProcessService : IServerProcessService
 
         if (startedAt.HasValue)
         {
+            // A new run: it has not finished starting yet.
             state.StartedAt = startedAt;
+            state.ReadyAt = readyAt;
+            if (!keepScheduleAnchor || state.ScheduleAnchor is null)
+            {
+                state.ScheduleAnchor = startedAt;
+            }
         }
 
         if (lastStoppedAt.HasValue || lastCrashAt.HasValue)
@@ -774,6 +869,8 @@ public sealed partial class ServerProcessService : IServerProcessService
         if (lastCrashAt.HasValue)
         {
             state.LastCrashAt = lastCrashAt;
+            state.CrashReason = crashReason;
+            state.CrashFollowUp = crashFollowUp;
             state.ProcessId = null;
             state.StartedAt = null;
         }
@@ -831,9 +928,16 @@ public sealed partial class ServerProcessService : IServerProcessService
                 managed.SawGameOutput = true;
             }
 
-            if (MinecraftOutputParser.IsServerReady(message))
+            if (!managed.ServerReady && MinecraftOutputParser.IsServerReady(message))
             {
                 managed.ServerReady = true;
+                // Still Online, but now ready for players: news for Discord ("is online") and the dashboard.
+                var state = GetRuntimeState(profile);
+                state.ReadyAt = DateTimeOffset.UtcNow;
+                state.StatusMessage = state.ProcessId is { } pid ? $"Online (PID {pid})" : "Online";
+                state.Quiet = false;
+                _startupCrashes.TryRemove(profile.Id, out _);
+                StateChanged?.Invoke(this, state);
                 if (managed.RecordWhenReady)
                 {
                     managed.RecordWhenReady = false;
@@ -1374,11 +1478,17 @@ public sealed partial class ServerProcessService : IServerProcessService
 
             process.EnableRaisingEvents = true;
             process.Exited += async (_, _) => await OnProcessExitedAsync(profile, managed);
-            // It was already running, so assume it had finished starting.
-            managed.ServerReady = true;
+            // It may still be loading (the manager restarted for an update during a long start): its log says.
+            // Up for a long time without a "Done" line in its log (rotated, or an unusual log setup): no pack takes
+            // that long to load, so treat it as up rather than block its backups and restarts.
+            var ready = LogShowsReady(logFile) || DateTimeOffset.UtcNow - record.StartedAt > TimeSpan.FromMinutes(20);
+            managed.ServerReady = ready;
+            managed.SawGameOutput = true;
             StartScriptWatch(profile, managed);
 
-            SetState(profile, ServerStatus.Online, $"Online (PID {process.Id})", process.Id, startedAt: record.StartedAt);
+            SetState(profile, ServerStatus.Online, $"{(ready ? "Online" : "Loading")} (PID {process.Id})", process.Id, startedAt: record.StartedAt,
+                readyAt: ready ? record.StartedAt : null);
+            GetRuntimeState(profile).ScheduleAnchor = record.ScheduleAnchor ?? record.StartedAt;
             AppendActivity(profile, $"Reconnected to the running server (PID {process.Id}).");
             reconnected.Add(profile.ServerName);
             _ = RefreshPlayersAsync(profile, CancellationToken.None);
@@ -1491,7 +1601,8 @@ public sealed partial class ServerProcessService : IServerProcessService
                 if (current is not null && managed.WaitingForScriptRestart)
                 {
                     managed.WaitingForScriptRestart = false;
-                    SetState(profile, ServerStatus.Online, $"Online (PID {managed.Process.Id})", managed.Process.Id, startedAt: DateTimeOffset.UtcNow);
+                    SetState(profile, ServerStatus.Online, $"Loading (PID {managed.Process.Id})", managed.Process.Id, startedAt: DateTimeOffset.UtcNow,
+                        keepScheduleAnchor: true);
                 }
                 else if (current is null && managed.WaitingForScriptRestart &&
                          DateTimeOffset.UtcNow - managed.JavaGoneSince > ScriptRestartGrace)
@@ -1529,13 +1640,16 @@ public sealed partial class ServerProcessService : IServerProcessService
             else
             {
                 var exit = exitCode is { } code ? $"exit code {code}" : "an unknown exit code";
-                SetState(profile, ServerStatus.Crashed, $"Crashed with {exit}; the start script is restarting it", lastCrashAt: DateTimeOffset.UtcNow);
+                SetState(profile, ServerStatus.Crashed, $"Crashed with {exit}; the start script is restarting it", lastCrashAt: DateTimeOffset.UtcNow,
+                    crashReason: exit, crashFollowUp: "Its start script is restarting it.");
                 AppendLog(profile, "activity", $"Server crashed with {exit}. Its start script is restarting it.");
             }
 
             if (current is not null)
             {
-                SetState(profile, ServerStatus.Online, $"Online (PID {managed.Process.Id})", managed.Process.Id, startedAt: DateTimeOffset.UtcNow);
+                // The script started Java again by itself: the restart schedule stays on its times.
+                SetState(profile, ServerStatus.Online, $"Loading (PID {managed.Process.Id})", managed.Process.Id, startedAt: DateTimeOffset.UtcNow,
+                    keepScheduleAnchor: true);
             }
             else
             {
@@ -1576,11 +1690,35 @@ public sealed partial class ServerProcessService : IServerProcessService
         return null;
     }
 
-    private void RememberRunning(ServerProfile profile, Process process)
+    /// <summary>True when the server's current log has its "Done (...)!" line.</summary>
+    private static bool LogShowsReady(string logFile)
     {
         try
         {
-            _runningServers.Set(profile.Id, new RunningServerRecord(process.Id, process.StartTime.ToUniversalTime(), DateTimeOffset.UtcNow));
+            using var stream = new FileStream(logFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var reader = new StreamReader(stream);
+            while (reader.ReadLine() is { } line)
+            {
+                if (MinecraftOutputParser.IsServerReady(line))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // No log to go by: assume it is up, as before.
+            return true;
+        }
+    }
+
+    private void RememberRunning(ServerProfile profile, Process process, DateTimeOffset startedAt, DateTimeOffset scheduleAnchor)
+    {
+        try
+        {
+            _runningServers.Set(profile.Id, new RunningServerRecord(process.Id, process.StartTime.ToUniversalTime(), startedAt, scheduleAnchor));
         }
         catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
         {

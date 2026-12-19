@@ -111,7 +111,8 @@ public sealed class AdminMessageService : BackgroundService, IAdminMessageServic
                     }
 
                     var state = _serverProcessService.GetRuntimeState(profile);
-                    if (state.Status != ServerStatus.Online)
+                    // Still loading: a "say" would wait in the console and come out with the others once it is ready.
+                    if (state.Status != ServerStatus.Online || state.ReadyAt is null)
                     {
                         continue;
                     }

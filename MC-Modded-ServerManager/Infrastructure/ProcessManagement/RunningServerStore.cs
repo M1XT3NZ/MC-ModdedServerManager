@@ -7,7 +7,8 @@ namespace MC_Modded_ServerManager.Infrastructure.ProcessManagement;
 
 /// <summary>A server process that outlives the manager, so the next start can reconnect to it.</summary>
 /// <param name="ProcessStartTimeUtc">Guards against Windows reusing the PID for an unrelated process.</param>
-public sealed record RunningServerRecord(int ProcessId, DateTime ProcessStartTimeUtc, DateTimeOffset StartedAt);
+/// <param name="ScheduleAnchor">See <see cref="Core.Models.ServerRuntimeState.ScheduleAnchor"/>; missing in older files.</param>
+public sealed record RunningServerRecord(int ProcessId, DateTime ProcessStartTimeUtc, DateTimeOffset StartedAt, DateTimeOffset? ScheduleAnchor = null);
 
 /// <summary>Remembers running servers in data\running-servers.json.</summary>
 public sealed class RunningServerStore
