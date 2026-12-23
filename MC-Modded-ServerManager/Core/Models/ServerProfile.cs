@@ -83,6 +83,7 @@ public sealed class ServerStopOptions
     public bool BroadcastWarning { get; init; } = true;
     public string WarningMessage { get; init; } = "Server is stopping. Please disconnect safely.";
     public bool SaveAll { get; init; } = true;
+    public bool WaitForGracefulExit { get; init; }
     public bool ForceKillOnTimeout { get; init; }
     public TimeSpan Timeout { get; init; } = TimeSpan.FromSeconds(60);
 }

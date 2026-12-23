@@ -389,7 +389,7 @@ public sealed class ModpackUpdateService : IModpackUpdateService
                 Changes = changes
             }, extraModWarnings.Count == 0 ? "Server updated." : $"Server updated. {string.Join(" ", extraModWarnings)}");
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             throw;
         }
@@ -398,7 +398,11 @@ public sealed class ModpackUpdateService : IModpackUpdateService
             _logger.LogError(ex, "Update failed for {ServerName}", profile.ServerName);
             if (!string.IsNullOrWhiteSpace(rollbackFolder))
             {
-                TryRestoreRollback(profile.ServerRootFolder, rollbackFolder, appliedChanges);
+                if (!TryRestoreRollback(profile.ServerRootFolder, rollbackFolder, appliedChanges))
+                {
+                    var failure = new IncompleteModpackRollbackException("Rollback incomplete. Inspect the server files before starting.", ex);
+                    return OperationResult<ModpackUpdateResult>.Fail(failure.Message, failure);
+                }
             }
 
             return OperationResult<ModpackUpdateResult>.Fail($"Update failed and rollback was attempted: {ex.Message}", ex);
@@ -888,13 +892,14 @@ public sealed class ModpackUpdateService : IModpackUpdateService
         return rollback;
     }
 
-    private void TryRestoreRollback(string currentRoot, string rollbackRoot, IReadOnlyList<FileChangePreview> changes)
+    private bool TryRestoreRollback(string currentRoot, string rollbackRoot, IReadOnlyList<FileChangePreview> changes)
     {
         if (!Directory.Exists(rollbackRoot))
         {
-            return;
+            return false;
         }
 
+        var restored = true;
         // Files the update added are not in the rollback folder: remove them, or a new mod jar would sit next to
         // the restored old one and the server would refuse to start with the same mod twice.
         foreach (var added in changes.Where(change => change.ChangeKind == FileChangeKind.Added))
@@ -909,6 +914,7 @@ public sealed class ModpackUpdateService : IModpackUpdateService
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
+                restored = false;
                 _logger.LogWarning(ex, "Rollback could not remove {File}, which the failed update added", added.RelativePath);
             }
         }
@@ -925,9 +931,11 @@ public sealed class ModpackUpdateService : IModpackUpdateService
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 // Keep restoring the rest; the update result already reports the failure.
+                restored = false;
                 _logger.LogWarning(ex, "Rollback could not restore {File}", relative);
             }
         }
+        return restored;
     }
 
     private void SetTransientState(ServerProfile profile, ServerStatus status, string message)

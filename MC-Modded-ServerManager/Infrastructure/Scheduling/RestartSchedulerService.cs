@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using MC_Modded_ServerManager.Core.Enums;
 using MC_Modded_ServerManager.Core.Interfaces;
 using MC_Modded_ServerManager.Core.Models;
@@ -18,8 +19,8 @@ public sealed class RestartSchedulerService : BackgroundService, IRestartSchedul
     /// The restart each server is waiting for. <see cref="GetNextRestartAsync"/> always returns a future time
     /// (a time that has just passed rolls over to tomorrow), so the due restart is remembered here.
     /// </summary>
-    private readonly Dictionary<Guid, DateTimeOffset> _plannedRestart = new();
-    private readonly HashSet<string> _sentWarnings = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<Guid, DateTimeOffset> _plannedRestart = new();
+    private readonly ConcurrentDictionary<string, byte> _sentWarnings = new(StringComparer.OrdinalIgnoreCase);
 
     public RestartSchedulerService(
         IServerProfileRepository profileRepository,
@@ -105,6 +106,7 @@ public sealed class RestartSchedulerService : BackgroundService, IRestartSchedul
 
         var stop = await _serverProcessService.StopAsync(profile, new ServerStopOptions
         {
+            WaitForGracefulExit = true,
             BroadcastWarning = false,
             SaveAll = false,
             ForceKillOnTimeout = profile.ForceKillOnStopTimeout,
@@ -115,12 +117,21 @@ public sealed class RestartSchedulerService : BackgroundService, IRestartSchedul
             return stop;
         }
 
+        async Task<OperationResult> RecoverAsync(string problem)
+        {
+            _logger.LogWarning("Scheduled restart of {ServerName}: {Problem}", profile.ServerName, problem);
+            var recovery = await _serverProcessService.StartAsync(profile, cancellationToken);
+            return recovery.Success
+                ? OperationResult.Ok($"{problem}. Server started.")
+                : OperationResult.Fail($"{problem}. Server start failed: {recovery.Message}");
+        }
+
         if (profile.RestartSchedule.BackupBeforeRestart)
         {
             var backup = await _backupService.CreateBackupAsync(profile, "Scheduled restart", null, cancellationToken);
             if (!backup.Success)
             {
-                return OperationResult.Fail($"Restart backup failed: {backup.Message}");
+                return await RecoverAsync($"Restart backup failed: {backup.Message}");
             }
         }
 
@@ -128,7 +139,15 @@ public sealed class RestartSchedulerService : BackgroundService, IRestartSchedul
              profile.CurseForge.UpdateMode == ModpackUpdateMode.CheckBeforeScheduledRestart) &&
             profile.CurseForge.Enabled)
         {
-            var check = await _modpackUpdateService.CheckForUpdateAsync(profile, cancellationToken);
+            OperationResult<UpdateCheckResult> check;
+            try
+            {
+                check = await _modpackUpdateService.CheckForUpdateAsync(profile, cancellationToken);
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                return await RecoverAsync($"Update check failed: {ex.Message}");
+            }
             if (check.Success && check.Value?.UpdateAvailable == true)
             {
                 var update = await _modpackUpdateService.UpdateServerAsync(profile, new ModpackUpdateRequest
@@ -140,7 +159,8 @@ public sealed class RestartSchedulerService : BackgroundService, IRestartSchedul
 
                 if (!update.Success)
                 {
-                    return OperationResult.Fail($"Update before restart failed: {update.Message}");
+                    if (update.Exception is IncompleteModpackRollbackException) return OperationResult.Fail(update.Message);
+                    return await RecoverAsync($"Update before restart failed: {update.Message}");
                 }
             }
         }
@@ -156,6 +176,7 @@ public sealed class RestartSchedulerService : BackgroundService, IRestartSchedul
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        var active = new Dictionary<Guid, Task>();
         while (!stoppingToken.IsCancellationRequested)
         {
             try
@@ -163,10 +184,16 @@ public sealed class RestartSchedulerService : BackgroundService, IRestartSchedul
                 var profiles = await _profileRepository.GetAllAsync(stoppingToken);
                 foreach (var profile in profiles)
                 {
-                    await HandleProfileAsync(profile, stoppingToken);
+                    if (!active.ContainsKey(profile.Id)) active[profile.Id] = HandleProfileAsync(profile, stoppingToken);
+                }
+
+                foreach (var entry in active.Where(pair => pair.Value.IsCompleted).ToArray())
+                {
+                    active.Remove(entry.Key);
+                    await entry.Value;
                 }
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
                 break;
             }
@@ -175,22 +202,24 @@ public sealed class RestartSchedulerService : BackgroundService, IRestartSchedul
                 _logger.LogWarning(ex, "Restart scheduler loop failed");
             }
 
-            await Task.Delay(TimeSpan.FromSeconds(30), stoppingToken);
+            try { await Task.Delay(TimeSpan.FromSeconds(30), stoppingToken); }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
         }
+        await Task.WhenAll(active.Values);
     }
 
     private async Task HandleProfileAsync(ServerProfile profile, CancellationToken cancellationToken)
     {
         if (!profile.RestartSchedule.Enabled)
         {
-            _plannedRestart.Remove(profile.Id);
+            _plannedRestart.TryRemove(profile.Id, out _);
             return;
         }
 
         var now = DateTimeOffset.Now;
         if (_plannedRestart.TryGetValue(profile.Id, out var due) && now >= due)
         {
-            _plannedRestart.Remove(profile.Id);
+            _plannedRestart.TryRemove(profile.Id, out _);
             // A restart missed by more than a few minutes (PC asleep, manager closed) is skipped, not run late.
             if (now - due < TimeSpan.FromMinutes(5))
             {
@@ -214,7 +243,7 @@ public sealed class RestartSchedulerService : BackgroundService, IRestartSchedul
         var next = await GetNextRestartAsync(profile, cancellationToken);
         if (next is null)
         {
-            _plannedRestart.Remove(profile.Id);
+            _plannedRestart.TryRemove(profile.Id, out _);
             return;
         }
 
@@ -228,7 +257,7 @@ public sealed class RestartSchedulerService : BackgroundService, IRestartSchedul
             // send the 30, 15 and 10 minute warnings all at once.
             // Not while the server is still loading: nobody is on it yet, and the restart itself is skipped then.
             if (now >= warningAt && now - warningAt < TimeSpan.FromSeconds(90) && now < next.Value &&
-                _serverProcessService.GetRuntimeState(profile).ReadyAt is not null && _sentWarnings.Add(key))
+                _serverProcessService.GetRuntimeState(profile).ReadyAt is not null && _sentWarnings.TryAdd(key, 0))
             {
                 await _adminMessageService.BroadcastAsync(
                     profile,

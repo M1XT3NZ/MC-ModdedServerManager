@@ -13,7 +13,7 @@ public sealed partial class ServerProcessService : IServerProcessService
 {
     private readonly ConcurrentDictionary<Guid, ManagedServerProcess> _processes = new();
     private readonly ConcurrentDictionary<Guid, ServerRuntimeState> _states = new();
-    private readonly ConcurrentDictionary<Guid, byte> _starting = new();
+    private readonly ConcurrentDictionary<Guid, TaskCompletionSource> _starting = new();
     private readonly ILogService _logService;
     private readonly IJavaRuntimeService _javaRuntimeService;
     private readonly IRconService _rconService;
@@ -53,7 +53,8 @@ public sealed partial class ServerProcessService : IServerProcessService
     public async Task<OperationResult> StartAsync(ServerProfile profile, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (!_starting.TryAdd(profile.Id, 0))
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!_starting.TryAdd(profile.Id, started))
         {
             return OperationResult.Fail("Server is already starting.");
         }
@@ -65,6 +66,7 @@ public sealed partial class ServerProcessService : IServerProcessService
         finally
         {
             _starting.TryRemove(profile.Id, out _);
+            started.TrySetResult();
         }
     }
 
@@ -128,7 +130,7 @@ public sealed partial class ServerProcessService : IServerProcessService
                     : CreateStartInfo(profile, resolvedJava, launch);
             }
 
-            var process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
+            var process = new Process { StartInfo = startInfo };
             if (!process.Start())
             {
                 SetState(profile, ServerStatus.Offline, "Failed to start", quiet: quiet);
@@ -138,7 +140,14 @@ public sealed partial class ServerProcessService : IServerProcessService
             foreach (var answer in launch?.AutoAnswers ?? [])
             {
                 // Read by the script's question when it comes; harmless if it doesn't.
-                await process.StandardInput.WriteLineAsync(answer);
+                try
+                {
+                    await process.StandardInput.WriteLineAsync(answer);
+                }
+                catch (IOException) when (process.HasExited)
+                {
+                    break;
+                }
             }
 
             // A restart after a crash (and the quiet retry of a start) keeps the restart schedule on its times.
@@ -163,7 +172,6 @@ public sealed partial class ServerProcessService : IServerProcessService
 
             process.OutputDataReceived += (_, e) => AppendProcessOutput(profile, "stdout", e.Data);
             process.ErrorDataReceived += (_, e) => AppendProcessOutput(profile, "stderr", e.Data);
-            process.Exited += async (_, _) => await OnProcessExitedAsync(profile, managed);
             process.BeginOutputReadLine();
             process.BeginErrorReadLine();
             StartScriptWatch(profile, managed);
@@ -171,6 +179,13 @@ public sealed partial class ServerProcessService : IServerProcessService
             SetState(profile, ServerStatus.Online, $"Loading (PID {process.Id})", process.Id, startedAt: startedAt, quiet: quiet,
                 keepScheduleAnchor: keepScheduleAnchor);
             AppendActivity(profile, "Server process started.");
+            var launchFinished = _starting[profile.Id].Task;
+            process.Exited += async (_, _) =>
+            {
+                await launchFinished;
+                await OnProcessExitedAsync(profile, managed);
+            };
+            process.EnableRaisingEvents = true;
             return OperationResult.Ok("Server started.");
         }
         catch (OperationCanceledException)
@@ -252,10 +267,20 @@ public sealed partial class ServerProcessService : IServerProcessService
                 AppendActivity(profile, "The server is still loading; it stops as soon as it has finished.");
             }
 
-            await SendCommandAsync(profile, "stop", cancellationToken);
+            var stopCommand = await SendCommandAsync(profile, "stop", cancellationToken);
+            if (!stopCommand.Success && options.WaitForGracefulExit && !options.ForceKillOnTimeout && !managed.Process.HasExited)
+            {
+                if (scriptSuspended) ProcessTree.Resume(managed.Process);
+                managed.ExpectedStop = false;
+                foreach (var java in javaProcesses) java.Dispose();
+                return stopCommand;
+            }
 
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeoutCts.CancelAfter(timeout);
+            if (!options.WaitForGracefulExit || options.ForceKillOnTimeout)
+            {
+                timeoutCts.CancelAfter(timeout);
+            }
             try
             {
                 if (javaProcesses.Count > 0)
@@ -679,7 +704,7 @@ public sealed partial class ServerProcessService : IServerProcessService
 
     private async Task OnProcessExitedAsync(ServerProfile profile, ManagedServerProcess managed)
     {
-        _processes.TryRemove(new KeyValuePair<Guid, ManagedServerProcess>(profile.Id, managed));
+        if (!_processes.TryRemove(new KeyValuePair<Guid, ManagedServerProcess>(profile.Id, managed))) return;
         _runningServers.Remove(profile.Id);
         managed.Tailer?.Dispose();
         managed.ScriptWatch?.Dispose();
@@ -1094,7 +1119,8 @@ public sealed partial class ServerProcessService : IServerProcessService
     /// <summary>Starts again after a failed recorded start, without anything that would reach Discord.</summary>
     private async Task<OperationResult> StartWithoutNoticeAsync(ServerProfile profile)
     {
-        if (!_starting.TryAdd(profile.Id, 0))
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!_starting.TryAdd(profile.Id, started))
         {
             return OperationResult.Fail("Server is already starting.");
         }
@@ -1106,6 +1132,7 @@ public sealed partial class ServerProcessService : IServerProcessService
         finally
         {
             _starting.TryRemove(profile.Id, out _);
+            started.TrySetResult();
         }
     }
 
@@ -1476,8 +1503,6 @@ public sealed partial class ServerProcessService : IServerProcessService
             var logFile = Path.Combine(ServerFolderInspector.GetServerDirectory(profile), "logs", "latest.log");
             managed.Tailer = new LogFileTailer(logFile, line => AppendProcessOutput(profile, "log", line));
 
-            process.EnableRaisingEvents = true;
-            process.Exited += async (_, _) => await OnProcessExitedAsync(profile, managed);
             // It may still be loading (the manager restarted for an update during a long start): its log says.
             // Up for a long time without a "Done" line in its log (rotated, or an unusual log setup): no pack takes
             // that long to load, so treat it as up rather than block its backups and restarts.
@@ -1493,11 +1518,8 @@ public sealed partial class ServerProcessService : IServerProcessService
             reconnected.Add(profile.ServerName);
             _ = RefreshPlayersAsync(profile, CancellationToken.None);
 
-            if (process.HasExited)
-            {
-                // Exited between opening and subscribing; Exited may not fire for it.
-                _ = OnProcessExitedAsync(profile, managed);
-            }
+            process.Exited += async (_, _) => await OnProcessExitedAsync(profile, managed);
+            process.EnableRaisingEvents = true;
         }
 
         return reconnected;

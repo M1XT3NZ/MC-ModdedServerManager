@@ -108,6 +108,8 @@ public sealed class ModpackUpdateRequest
     public CurseForgeModpackFile? SelectedFile { get; init; }
 }
 
+public sealed class IncompleteModpackRollbackException(string message, Exception cause) : Exception(message, cause);
+
 public sealed class ModpackUpdateResult
 {
     public InstalledModpackVersion? InstalledVersion { get; set; }
