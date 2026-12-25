@@ -1145,7 +1145,12 @@ public sealed partial class ServerProcessService : IServerProcessService
         }
 
         string? problem = null;
-        if (!string.Equals(NormalizeScript(recorded.Script), NormalizeScript(profile.StartupScriptPath), StringComparison.OrdinalIgnoreCase))
+        if (string.IsNullOrWhiteSpace(recorded.JavaPath) || recorded.Arguments is not { Count: > 0 } ||
+            recorded.Arguments.Any(a => a is null))
+        {
+            problem = "the recorded Java command is incomplete";
+        }
+        else if (!string.Equals(NormalizeScript(recorded.Script), NormalizeScript(profile.StartupScriptPath), StringComparison.OrdinalIgnoreCase))
         {
             problem = "the start script was changed";
         }
@@ -1171,7 +1176,7 @@ public sealed partial class ServerProcessService : IServerProcessService
         await _profileRepository.UpdateAsync(profile, p => p.RecordedLaunch = null, cancellationToken);
         return null;
 
-        static string NormalizeScript(string path) => path.Replace('/', '\\').Trim();
+        static string NormalizeScript(string? path) => (path ?? string.Empty).Replace('/', '\\').Trim();
     }
 
     /// <summary>

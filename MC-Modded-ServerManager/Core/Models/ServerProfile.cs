@@ -8,12 +8,12 @@ public sealed class ServerProfile
     public string ServerName { get; set; } = "New Server";
     public string ServerRootFolder { get; set; } = string.Empty;
     public string JavaExecutablePath { get; set; } = "java";
-    public string JavaMemoryMin { get; set; } = "4G";
-    public string JavaMemoryMax { get; set; } = "8G";
+    public string JavaMemoryMin { get; set => field = string.IsNullOrWhiteSpace(value) ? "4G" : value; } = "4G";
+    public string JavaMemoryMax { get; set => field = string.IsNullOrWhiteSpace(value) ? "8G" : value; } = "8G";
     public string ServerJarPath { get; set; } = string.Empty;
     public string StartupScriptPath { get; set; } = string.Empty;
-    public string AdditionalJvmArguments { get; set; } = string.Empty;
-    public string AdditionalServerArguments { get; set; } = "nogui";
+    public string AdditionalJvmArguments { get; set => field = value ?? string.Empty; } = string.Empty;
+    public string AdditionalServerArguments { get; set => field = value ?? string.Empty; } = "nogui";
     public string WorkingDirectory { get; set; } = string.Empty;
     public bool UseStartupScript { get; set; }
 
